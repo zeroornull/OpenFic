@@ -127,6 +127,15 @@ class Settings(BaseSettings):
     agent_attachments_dir: Path = BACKEND_DATA_DIR / "agent-attachments"
     chapter_exports_dir: Path = BACKEND_DATA_DIR / "chapter-exports"
     static_dir: Path = BACKEND_DATA_DIR
+    excerpt_s3_endpoint: str = Field(default="", validation_alias="OPENFIC_EXCERPT_S3_ENDPOINT")
+    excerpt_s3_bucket: str = Field(default="", validation_alias="OPENFIC_EXCERPT_S3_BUCKET")
+    excerpt_s3_access_key_id: str = Field(
+        default="", validation_alias="OPENFIC_EXCERPT_S3_ACCESS_KEY_ID"
+    )
+    excerpt_s3_secret_access_key: str = Field(
+        default="", validation_alias="OPENFIC_EXCERPT_S3_SECRET_ACCESS_KEY"
+    )
+    excerpt_s3_region: str = Field(default="us-east-1", validation_alias="OPENFIC_EXCERPT_S3_REGION")
 
     @field_validator("database_backend", mode="before")
     @classmethod

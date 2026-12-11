@@ -86,6 +86,20 @@ class LLMStreamChunk:
     first_token_ms: int | None = None
 
 
+def message_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text", "")))
+        return "".join(parts)
+    return str(content)
+
+
 class LLMClient:
     """LLM模型调用客户端，使用LangChain组件支持流式和非流式调用。"""
 
@@ -166,11 +180,7 @@ class LLMClient:
                 llm.ainvoke(lc_messages),
                 timeout=effective_timeout,
             )
-            content = (
-                response.content
-                if isinstance(response.content, str)
-                else str(response.content)
-            )
+            content = message_text(response.content)
             reasoning_content = self._extract_reasoning_content(response)
 
             return LLMResponse(
@@ -188,6 +198,24 @@ class LLMClient:
         except Exception as e:
             logger.error(f"LLM调用失败: {e}")
             raise
+
+    async def complete_messages(
+        self, messages: list[BaseMessage], timeout: int | None = None
+    ) -> LLMResponse:
+        """Invoke the model with messages that may include an image."""
+        llm = self._get_llm()
+        effective_timeout = timeout or self.config.request_timeout
+        try:
+            response = await asyncio.wait_for(
+                llm.ainvoke(messages),
+                timeout=effective_timeout,
+            )
+        except asyncio.TimeoutError:
+            raise LLMTimeoutError(f"LLM调用超时 ({effective_timeout}s)") from None
+        except Exception as exc:
+            logger.error(f"LLM调用失败: {exc}")
+            raise
+        return LLMResponse(content=message_text(getattr(response, "content", "")))
 
     async def generate_stream(
         self, messages: list[dict[str, str]]

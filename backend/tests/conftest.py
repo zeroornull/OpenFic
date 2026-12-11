@@ -27,6 +27,7 @@ from app.api.routers import (
     audio,
     agent_rules,
     quick_prompts,
+    excerpts,
     agent_definitions,
     agent_runtime,
     background,
@@ -119,6 +120,7 @@ def _create_test_app() -> FastAPI:
     test_app.include_router(agent_definitions.router, prefix="/api/v1")
     test_app.include_router(agent_rules.router, prefix="/api/v1")
     test_app.include_router(quick_prompts.router, prefix="/api/v1")
+    test_app.include_router(excerpts.router, prefix="/api/v1")
     test_app.include_router(retrieval_index.router, prefix="/api/v1")
     test_app.include_router(retrieval_index.global_router, prefix="/api/v1")
     test_app.include_router(runtime_config.router, prefix="/api/v1")

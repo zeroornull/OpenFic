@@ -15,6 +15,7 @@ from app.storage.models.llm_audit_log import LLMAuditLog
 from app.storage.models.agent_memory import AgentMemory
 from app.storage.models.agent_rule import AgentRule
 from app.storage.models.quick_prompt import QuickPrompt
+from app.storage.models.excerpt import Excerpt
 from app.agent_runtime.persistence.model import AgentAttachment, AgentContextCompaction, AgentRunMessage
 from app.storage.models.character import Character, CharacterRelationship, RevisionCharacterRelationshipSnapshot
 from app.storage.models.chapter_collaboration import ChapterCollaboration
@@ -52,6 +53,7 @@ __all__ = [
     "AgentMemory",
     "AgentRule",
     "QuickPrompt",
+    "Excerpt",
     "AgentAttachment",
     "AgentContextCompaction",
     "AgentRunMessage",

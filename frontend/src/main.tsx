@@ -10,6 +10,7 @@ import { Toaster } from "./components/toaster";
 import { AppLayout } from "./features/app-shell";
 import { AuthPage } from "./features/auth";
 import { CharactersPage } from "./features/characters";
+import { ExcerptsPage } from "./features/excerpts";
 import { PluginPage } from "./features/plugins/plugin-page";
 import { PromptChainsPage } from "./features/prompt-chains";
 import { fetchSettings, updateSettings } from "./features/settings/lib/settings-api";
@@ -231,6 +232,10 @@ function AppContent({
           <Route
             path="/characters"
             element={<CharactersPage />}
+          />
+          <Route
+            path="/excerpts"
+            element={<ExcerptsPage />}
           />
           <Route
             path="/prompt-chains"

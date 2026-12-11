@@ -6,6 +6,7 @@ const distDir = fileURLToPath(new URL("../dist", import.meta.url));
 
 const EXCLUDE_FILES = new Set(["font-faces.css", "sw.js", "sw-precache.js"]);
 const EXCLUDE_EXTS = new Set([".woff2", ".woff", ".ttf", ".otf", ".eot", ".map"]);
+const EXCLUDE_PREFIXES = [];
 const NON_WOFF2_EXTS = new Set([".woff", ".ttf", ".otf", ".eot"]);
 const FONT_FACE_PATTERN = /@font-face\s*\{[^}]*\}/g;
 
@@ -97,7 +98,7 @@ const files = walk(distDir, []);
 const precacheList = files
   .filter((f) => {
     const name = f.split(sep).pop();
-    if (EXCLUDE_FILES.has(name)) {
+    if (EXCLUDE_FILES.has(name) || EXCLUDE_PREFIXES.some((prefix) => name.startsWith(prefix))) {
       return false;
     }
     const dot = name.lastIndexOf(".");

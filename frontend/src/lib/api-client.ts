@@ -70,6 +70,64 @@ export async function deleteQuickPrompt(id: string): Promise<void> {
   await apiClient.delete(`/quick-prompts/${id}`);
 }
 
+export interface Excerpt {
+  id: string;
+  text: string;
+  book_title: string;
+  author: string;
+  comment: string;
+  image_key: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ExcerptInput = Pick<
+  Excerpt,
+  "text" | "book_title" | "author" | "comment" | "image_key"
+>;
+
+export function excerptImageUrl(id: string): string {
+  return `${getApiBaseUrl()}/excerpts/${id}/image`;
+}
+
+export async function fetchExcerpts(q: string): Promise<Excerpt[]> {
+  const response = await apiClient.get<Excerpt[]>("/excerpts", {
+    params: q ? { q } : undefined,
+  });
+  return response.data;
+}
+
+export async function saveExcerpt(excerpt: ExcerptInput, id?: string): Promise<Excerpt> {
+  const response = id
+    ? await apiClient.put<Excerpt>(`/excerpts/${id}`, excerpt)
+    : await apiClient.post<Excerpt>("/excerpts", excerpt);
+  return response.data;
+}
+
+export async function createExcerpts(
+  batch: Omit<ExcerptInput, "text"> & { texts: string[] },
+): Promise<Excerpt[]> {
+  const response = await apiClient.post<Excerpt[]>("/excerpts/batch", batch);
+  return response.data;
+}
+
+export async function deleteExcerpt(id: string): Promise<void> {
+  await apiClient.delete(`/excerpts/${id}`);
+}
+
+export async function recognizeExcerptPhoto(
+  file: File,
+): Promise<{ image_key: string; text: string }> {
+  const body = new FormData();
+  body.append("file", file);
+  const response = await apiClient.post<{ image_key: string; text: string }>(
+    "/excerpts/recognize",
+    body,
+    { headers: { "Content-Type": "multipart/form-data" }, timeout: 180000 },
+  );
+  return response.data;
+}
+
 let isAuthenticationRedirecting = false;
 
 export function handleAuthenticationFailure(): void {

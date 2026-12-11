@@ -173,44 +173,48 @@ export function ExcerptsPage() {
                       className="excerpts-card"
                     >
                       {excerpt.image_key && (
-                        <img
-                          className="excerpts-photo"
-                          src={excerptImageUrl(excerpt.id)}
-                          alt=""
-                        />
+                        <div className="excerpts-photo-frame">
+                          <img
+                            className="excerpts-photo"
+                            src={excerptImageUrl(excerpt.id)}
+                            alt=""
+                          />
+                        </div>
                       )}
-                      <blockquote className="excerpts-quote">{excerpt.text}</blockquote>
-                      {excerpt.comment && <p className="excerpts-comment">{excerpt.comment}</p>}
-                      <Flex
-                        justify="end"
-                        gap="1"
-                        className="excerpts-card-actions"
-                      >
-                        <IconButton
-                          variant="ghost"
-                          color="gray"
-                          aria-label={t("excerpts.copy")}
-                          onClick={() => void copyExcerpt(excerpt)}
+                      <div className="excerpts-card-body">
+                        <blockquote className="excerpts-quote">{excerpt.text}</blockquote>
+                        {excerpt.comment && <p className="excerpts-comment">{excerpt.comment}</p>}
+                        <Flex
+                          justify="end"
+                          gap="1"
+                          className="excerpts-card-actions"
                         >
-                          <Copy size={16} />
-                        </IconButton>
-                        <IconButton
-                          variant="ghost"
-                          color="gray"
-                          aria-label={t("excerpts.edit")}
-                          onClick={() => setEditorTarget({ kind: "edit", excerpt })}
-                        >
-                          <Pencil size={16} />
-                        </IconButton>
-                        <IconButton
-                          variant="ghost"
-                          color="gray"
-                          aria-label={t("excerpts.delete")}
-                          onClick={() => setDeleteTarget(excerpt)}
-                        >
-                          <Trash2 size={16} />
-                        </IconButton>
-                      </Flex>
+                          <IconButton
+                            variant="ghost"
+                            color="gray"
+                            aria-label={t("excerpts.copy")}
+                            onClick={() => void copyExcerpt(excerpt)}
+                          >
+                            <Copy size={16} />
+                          </IconButton>
+                          <IconButton
+                            variant="ghost"
+                            color="gray"
+                            aria-label={t("excerpts.edit")}
+                            onClick={() => setEditorTarget({ kind: "edit", excerpt })}
+                          >
+                            <Pencil size={16} />
+                          </IconButton>
+                          <IconButton
+                            variant="ghost"
+                            color="gray"
+                            aria-label={t("excerpts.delete")}
+                            onClick={() => setDeleteTarget(excerpt)}
+                          >
+                            <Trash2 size={16} />
+                          </IconButton>
+                        </Flex>
+                      </div>
                     </article>
                   ))}
                 </div>

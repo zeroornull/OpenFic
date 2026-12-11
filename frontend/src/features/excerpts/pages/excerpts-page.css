@@ -85,20 +85,39 @@
 }
 
 .excerpts-card {
-  padding: 16px 16px 8px;
-  border-radius: var(--radius-3);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--radius-4);
   background: var(--color-panel-solid);
-  box-shadow: 0 0 0 1px var(--gray-a5);
+  box-shadow: 0 0 0 1px var(--gray-a6);
+}
+
+.excerpts-photo-frame {
+  overflow: hidden;
+  margin: 10px 10px 0;
+  border-radius: var(--radius-3);
+  background: var(--gray-a3);
+  line-height: 0;
 }
 
 .excerpts-photo {
   display: block;
   width: 100%;
-  max-height: 220px;
-  margin-bottom: 12px;
-  border-radius: var(--radius-2);
+  max-height: 240px;
+  border-radius: var(--radius-3);
   object-fit: contain;
+  object-position: center;
   background: var(--gray-a3);
+}
+
+.excerpts-photo-frame .excerpts-photo {
+  border-radius: 0;
+  background: transparent;
+}
+
+.excerpts-card-body {
+  padding: 12px 14px 6px;
 }
 
 .excerpts-quote {
@@ -139,8 +158,9 @@
 
 .excerpts-mobile-add {
   flex-shrink: 0;
-  padding: 16px 0 14px;
+  padding: 12px 0 14px;
   background: var(--color-background);
+  box-shadow: 0 -1px 0 var(--gray-a5);
 }
 
 .excerpts-mobile-add .rt-Button {

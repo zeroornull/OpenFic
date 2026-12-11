@@ -88,9 +88,9 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  border: 1px solid var(--gray-8);
   border-radius: var(--radius-4);
   background: var(--color-panel-solid);
-  box-shadow: 0 0 0 1px var(--gray-a6);
 }
 
 .excerpts-photo-frame {

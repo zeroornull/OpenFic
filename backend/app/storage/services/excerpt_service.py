@@ -12,11 +12,11 @@ from app.background.llm.resolver import BackgroundModelUnavailableError, resolve
 from app.core.errors import NotFoundError
 from app.core.ids import generate_id
 from app.models.clients import LLMClient
+from app.storage.database import create_session
 from app.storage.models.excerpt import Excerpt
 from app.storage.services.excerpt_s3 import (
     ExcerptStorageError,
     ExcerptStorageUnavailable,
-    delete_object,
     put_object,
     storage_ready,
 )
@@ -31,6 +31,10 @@ _TRANSCRIBE_PROMPT = (
     "把图片中的正文按阅读顺序原样抄写。保留标点和换行。"
     "不要加说明。如果没有可辨认的文字，只返回空字符串。"
 )
+
+
+class ExcerptRecognitionError(RuntimeError):
+    """The picture was readable, but the model could not transcribe it."""
 
 
 async def list_excerpts(session: AsyncSession, query: str = "") -> list[Excerpt]:
@@ -104,25 +108,35 @@ async def update_excerpt(
     return excerpt
 
 
-async def delete_excerpt(session: AsyncSession, excerpt_id: str) -> None:
+async def delete_excerpt(session: AsyncSession, excerpt_id: str) -> str:
+    """Delete the row and return a photo key that no remaining excerpt uses."""
     excerpt = await get_excerpt(session, excerpt_id)
     image_key = excerpt.image_key
     await session.delete(excerpt)
     await session.flush()
-    if not image_key:
-        return
+    if image_key and not await photo_is_referenced(session, image_key):
+        return image_key
+    return ""
+
+
+async def photo_is_referenced(session: AsyncSession, image_key: str) -> bool:
     remaining = await session.scalar(
         select(func.count()).select_from(Excerpt).where(col(Excerpt.image_key) == image_key)
     )
-    if not remaining:
-        await delete_object(image_key)
+    return bool(remaining)
 
 
 def image_extension(content_type: str) -> str | None:
     return _IMAGE_TYPES.get(content_type.split(";", 1)[0].strip().lower())
 
 
-async def recognize_photo(session: AsyncSession, data: bytes, content_type: str) -> tuple[str, str]:
+async def recognize_photo(data: bytes, content_type: str) -> str:
+    if image_extension(content_type) is None:
+        raise ExcerptRecognitionError("只接受 jpg、png、webp 或 gif")
+    return await _transcribe(data, content_type)
+
+
+async def store_photo(data: bytes, content_type: str) -> str:
     if not storage_ready():
         raise ExcerptStorageUnavailable("摘抄照片的 S3 还没配置")
     extension = image_extension(content_type)
@@ -130,15 +144,18 @@ async def recognize_photo(session: AsyncSession, data: bytes, content_type: str)
         raise ExcerptStorageError("只接受 jpg、png、webp 或 gif")
     image_key = f"excerpts/{generate_id()}.{extension}"
     await put_object(image_key, data, content_type.split(";", 1)[0])
-    return image_key, await _transcribe(session, data, content_type)
+    return image_key
 
 
-async def _transcribe(session: AsyncSession, data: bytes, content_type: str) -> str:
+async def _transcribe(data: bytes, content_type: str) -> str:
+    session = await create_session()
     try:
         resolved = await resolve_background_llm(session, model_policy="default_model")
-    except BackgroundModelUnavailableError:
+    except BackgroundModelUnavailableError as exc:
         logger.warning("摘抄识图没有可用的默认模型")
-        return ""
+        raise ExcerptRecognitionError("没有可用的默认模型") from exc
+    finally:
+        await session.close()
     client = LLMClient(replace(resolved.client.config, temperature=0, max_tokens=4096))
     media_type = content_type.split(";", 1)[0]
     encoded = base64.b64encode(data).decode()
@@ -156,7 +173,7 @@ async def _transcribe(session: AsyncSession, data: bytes, content_type: str) -> 
                 )
             ]
         )
-    except Exception:
+    except Exception as exc:
         logger.exception("摘抄识图失败")
-        return ""
+        raise ExcerptRecognitionError("识图失败，请再试") from exc
     return response.content.strip()

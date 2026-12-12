@@ -142,7 +142,10 @@
     "delete": "删除",
     "deleteConfirm": "删除这句摘抄？",
     "edit": "编辑",
-    "saveFailed": "保存失败，请再试"
+    "saveFailed": "保存失败，请再试",
+    "tooMany": "一次最多保存 50 句，请少选一些。",
+    "photoUnsupported": "这种图片打不开，请换 jpg 或 png。",
+    "photoTooLarge": "照片缩小后仍然超过 8MB。"
   },
   "projects": {
     "newProject": "新建项目",

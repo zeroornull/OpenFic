@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
 import hmac
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 
@@ -42,13 +42,23 @@ def _require_ready() -> None:
 
 
 def _object_url(key: str) -> tuple[str, str, str]:
+    """Return the request URL, signed host, and canonical path for one object.
+
+    The signed host omits the default port, and the canonical path includes any
+    path prefix on the endpoint. Those are the values the HTTP client sends.
+    """
     endpoint = settings.excerpt_s3_endpoint.strip().rstrip("/")
     parts = urlsplit(endpoint)
-    host = parts.netloc
+    scheme = parts.scheme or "https"
+    host = parts.hostname or ""
+    port = parts.port
+    if port and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        host = f"{host}:{port}"
+    prefix = parts.path.rstrip("/")
     bucket = quote(settings.excerpt_s3_bucket.strip(), safe="")
     object_key = quote(key, safe="/")
-    canonical_uri = f"/{bucket}/{object_key}"
-    return f"{endpoint}{canonical_uri}", host, canonical_uri
+    canonical_uri = f"{prefix}/{bucket}/{object_key}" if prefix else f"/{bucket}/{object_key}"
+    return urlunsplit((scheme, host, canonical_uri, "", "")), host, canonical_uri
 
 
 def _signature(secret: str, date: str, region: str, string_to_sign: str) -> str:
@@ -130,8 +140,11 @@ async def _request(method: str, key: str, payload: bytes = b"", content_type: st
         content_type=content_type,
         now=datetime.now(UTC),
     )
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        response = await client.request(method, url, content=payload or None, headers=headers)
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+            response = await client.request(method, url, content=payload or None, headers=headers)
+    except httpx.HTTPError as exc:
+        raise ExcerptStorageError(f"S3 {method} failed") from exc
     if response.status_code >= 400:
         raise ExcerptStorageError(f"S3 {method} failed: {response.status_code}")
     return response

@@ -114,21 +114,48 @@ async def test_image_key_is_stored_and_rejected_when_invalid(client: AsyncClient
     assert (await client.post(URL, json={"text": "坏照片", "image_key": "../secret.jpg"})).status_code == 422
 
 
-async def test_recognize_reports_missing_s3(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_store_photo_reports_missing_s3(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "excerpt_s3_endpoint", "")
     monkeypatch.setattr(settings, "excerpt_s3_bucket", "")
     monkeypatch.setattr(settings, "excerpt_s3_access_key_id", "")
     monkeypatch.setattr(settings, "excerpt_s3_secret_access_key", "")
     response = await client.post(
-        f"{URL}/recognize", files={"file": ("page.jpg", b"image-bytes", "image/jpeg")}
+        f"{URL}/photos", files={"file": ("page.jpg", b"image-bytes", "image/jpeg")}
     )
     assert response.status_code == 503
+    assert response.json()["detail"] == "摘抄照片的 S3 还没配置"
     assert await _listed_texts(client) == []
 
 
-async def test_recognize_returns_model_text_and_photo_key(
+async def test_recognize_returns_model_text(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_transcribe(data: bytes, content_type: str) -> str:
+        assert data == b"image-bytes"
+        assert content_type == "image/jpeg"
+        return "春风又绿江南岸"
+
+    monkeypatch.setattr(excerpt_service, "_transcribe", fake_transcribe)
+    response = await client.post(
+        f"{URL}/recognize", files={"file": ("page.jpg", b"image-bytes", "image/jpeg")}
+    )
+    assert response.status_code == 200
+    assert response.json() == {"text": "春风又绿江南岸"}
+
+
+async def test_recognize_reports_model_failure(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    async def fake_transcribe(data: bytes, content_type: str) -> str:
+        raise excerpt_service.ExcerptRecognitionError("没有可用的默认模型")
+
+    monkeypatch.setattr(excerpt_service, "_transcribe", fake_transcribe)
+    response = await client.post(
+        f"{URL}/recognize", files={"file": ("page.jpg", b"image-bytes", "image/jpeg")}
+    )
+    assert response.status_code == 502
+    assert response.json()["detail"] == "没有可用的默认模型"
+
+
+async def test_store_photo_puts_object(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "excerpt_s3_endpoint", "https://s3.example")
     monkeypatch.setattr(settings, "excerpt_s3_bucket", "openfic-excerpts")
     monkeypatch.setattr(settings, "excerpt_s3_access_key_id", "key")
@@ -139,20 +166,68 @@ async def test_recognize_returns_model_text_and_photo_key(
         assert content_type == "image/jpeg"
         stored[key] = body
 
-    async def fake_transcribe(session, data: bytes, content_type: str) -> str:
-        assert data == b"image-bytes"
-        return "春风又绿江南岸"
-
     monkeypatch.setattr(excerpt_service, "put_object", fake_put)
-    monkeypatch.setattr(excerpt_service, "_transcribe", fake_transcribe)
     response = await client.post(
-        f"{URL}/recognize", files={"file": ("page.jpg", b"image-bytes", "image/jpeg")}
+        f"{URL}/photos", files={"file": ("page.jpg", b"image-bytes", "image/jpeg")}
     )
+    assert response.status_code == 201
+    image_key = response.json()["image_key"]
+    assert stored[image_key] == b"image-bytes"
+
+
+async def test_shared_photo_url_is_cacheable(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.api.routers import excerpts as excerpts_router
+    from app.storage.services.excerpt_s3 import StoredObject
+
+    image_key = "excerpts/abc12345.jpg"
+    created = await client.post(URL, json={"text": "有照片", "image_key": image_key})
+    assert created.status_code == 201
+
+    async def fake_get(key: str) -> StoredObject:
+        assert key == image_key
+        return StoredObject(body=b"img", media_type="image/jpeg")
+
+    monkeypatch.setattr(excerpts_router, "get_object", fake_get)
+    response = await client.get(f"{URL}/images/{image_key}")
     assert response.status_code == 200
-    body = response.json()
-    assert body["text"] == "春风又绿江南岸"
-    assert body["image_key"] in stored
-    assert stored[body["image_key"]] == b"image-bytes"
+    assert response.content == b"img"
+    assert response.headers["cache-control"] == "private, max-age=31536000, immutable"
+
+
+async def test_delete_still_succeeds_when_photo_storage_fails(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from app.storage.services import excerpt_s3
+
+    monkeypatch.setattr(settings, "excerpt_s3_endpoint", "https://s3.example")
+    monkeypatch.setattr(settings, "excerpt_s3_bucket", "openfic-excerpts")
+    monkeypatch.setattr(settings, "excerpt_s3_access_key_id", "key")
+    monkeypatch.setattr(settings, "excerpt_s3_secret_access_key", "secret")
+    image_key = "excerpts/abc12345.jpg"
+    created = await client.post(URL, json={"text": "有照片", "image_key": image_key})
+    assert created.status_code == 201
+
+    class RefusingClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "RefusingClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def request(self, *args: object, **kwargs: object) -> None:
+            raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(excerpt_s3.httpx, "AsyncClient", RefusingClient)
+    excerpt_id = created.json()["id"]
+    assert (await client.delete(f"{URL}/{excerpt_id}")).status_code == 204
+    assert await _listed_texts(client) == []
 
 
 async def test_create_accepts_text_at_limit_after_strip(client: AsyncClient) -> None:

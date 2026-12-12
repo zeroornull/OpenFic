@@ -176,7 +176,7 @@ export function ExcerptsPage() {
                         <div className="excerpts-photo-frame">
                           <img
                             className="excerpts-photo"
-                            src={excerptImageUrl(excerpt.id)}
+                            src={excerptImageUrl(excerpt.image_key)}
                             alt=""
                           />
                         </div>

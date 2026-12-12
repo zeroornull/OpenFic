@@ -8,14 +8,20 @@ import { toast } from "@/components";
 import { useAppShell } from "@/features/app-shell";
 import {
   createExcerpts,
+  deleteExcerptPhoto,
+  excerptErrorMessage,
   excerptImageUrl,
   recognizeExcerptPhoto,
   saveExcerpt,
+  uploadExcerptPhoto,
   type Excerpt,
   type ExcerptInput,
 } from "@/lib/api-client";
 
+import { ExcerptPhotoError, prepareExcerptPhoto } from "../lib/prepare-excerpt-photo";
 import { splitExcerptLines } from "../lib/split-excerpt-lines";
+
+const MAX_SPLIT_SENTENCES = 50;
 
 export type BookPair = Pick<Excerpt, "book_title" | "author">;
 
@@ -49,6 +55,7 @@ export function ExcerptDialog({ target, lastBook, onClose, onCreated }: ExcerptD
         }
       : { ...lastBook, text: "", comment: "", image_key: "" },
   );
+  const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   useEffect(() => {
     return () => {
@@ -59,18 +66,32 @@ export function ExcerptDialog({ target, lastBook, onClose, onCreated }: ExcerptD
   const [isRecognizing, setIsRecognizing] = useState(false);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const albumInputRef = useRef<HTMLInputElement>(null);
+  const saveLocked = useRef(false);
 
   const saveMutation = useMutation({
-    mutationFn: (texts: string[] | null): Promise<unknown> =>
-      texts
-        ? createExcerpts({
-            book_title: draft.book_title,
-            author: draft.author,
-            comment: draft.comment,
-            image_key: draft.image_key,
-            texts,
-          })
-        : saveExcerpt(draft, editing?.id),
+    mutationFn: async (texts: string[] | null): Promise<unknown> => {
+      let imageKey = draft.image_key;
+      let uploadedKey = "";
+      if (photoFile) {
+        uploadedKey = (await uploadExcerptPhoto(photoFile)).image_key;
+        imageKey = uploadedKey;
+      }
+      const payload = { ...draft, image_key: imageKey };
+      try {
+        return texts
+          ? await createExcerpts({
+              book_title: payload.book_title,
+              author: payload.author,
+              comment: payload.comment,
+              image_key: payload.image_key,
+              texts,
+            })
+          : await saveExcerpt(payload, editing?.id);
+      } catch (error) {
+        if (uploadedKey) await deleteExcerptPhoto(uploadedKey).catch(() => undefined);
+        throw error;
+      }
+    },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["excerpts"] });
       if (!editing) {
@@ -78,7 +99,10 @@ export function ExcerptDialog({ target, lastBook, onClose, onCreated }: ExcerptD
       }
       onClose();
     },
-    onError: () => toast.error(t("excerpts.saveFailed")),
+    onError: (error) => toast.error(excerptErrorMessage(error, t("excerpts.saveFailed"))),
+    onSettled: () => {
+      saveLocked.current = false;
+    },
   });
 
   const updateDraft = (field: keyof ExcerptInput, value: string) =>
@@ -87,26 +111,40 @@ export function ExcerptDialog({ target, lastBook, onClose, onCreated }: ExcerptD
   const handleImage = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file) return;
+    if (!file || isRecognizing) return;
+    let prepared: File;
+    try {
+      prepared = await prepareExcerptPhoto(file);
+    } catch (error) {
+      const tooLarge = error instanceof ExcerptPhotoError && error.code === "too-large";
+      toast.error(t(tooLarge ? "excerpts.photoTooLarge" : "excerpts.photoUnsupported"));
+      return;
+    }
     setIsRecognizing(true);
-    const recognized = await recognizeExcerptPhoto(file).catch(() => null);
-    setIsRecognizing(false);
-    if (!recognized) {
-      toast.error(t("excerpts.photoFailed"));
-      return;
+    try {
+      const recognized = await recognizeExcerptPhoto(prepared);
+      setPhotoFile(prepared);
+      setPreviewUrl((current) => {
+        if (current) URL.revokeObjectURL(current);
+        return URL.createObjectURL(prepared);
+      });
+      const text = recognized.text.trim();
+      if (!text) {
+        toast.error(t("excerpts.recognizeFailed"));
+        return;
+      }
+      let replaced = false;
+      setDraft((current) => {
+        if (current.text.trim()) return current;
+        replaced = true;
+        return { ...current, text };
+      });
+      if (replaced) setSplitChoices(null);
+    } catch (error) {
+      toast.error(excerptErrorMessage(error, t("excerpts.photoFailed")));
+    } finally {
+      setIsRecognizing(false);
     }
-    setPreviewUrl((current) => {
-      if (current) URL.revokeObjectURL(current);
-      return URL.createObjectURL(file);
-    });
-    updateDraft("image_key", recognized.image_key);
-    const text = recognized.text.trim();
-    if (!text) {
-      toast.error(t("excerpts.recognizeFailed"));
-      return;
-    }
-    setSplitChoices(null);
-    updateDraft("text", text);
   };
 
   const toggleSplit = () =>
@@ -126,15 +164,22 @@ export function ExcerptDialog({ target, lastBook, onClose, onCreated }: ExcerptD
   const selectedSplitTexts = splitChoices
     ?.filter((choice) => choice.checked)
     .map((choice) => choice.text);
+  const splitCount = selectedSplitTexts?.length ?? 0;
+  const tooManySplits = splitChoices !== null && splitCount > MAX_SPLIT_SENTENCES;
+  const saveDisabled =
+    saveMutation.isPending ||
+    isRecognizing ||
+    tooManySplits ||
+    (splitChoices ? splitCount === 0 : !draft.text.trim());
 
   const handleSave = () => {
+    if (saveDisabled || saveLocked.current) return;
+    saveLocked.current = true;
     if (!splitChoices) {
       saveMutation.mutate(null);
       return;
     }
-    if (selectedSplitTexts && selectedSplitTexts.length > 0) {
-      saveMutation.mutate(selectedSplitTexts);
-    }
+    saveMutation.mutate(selectedSplitTexts ?? []);
   };
 
   const photoButtonProps = {
@@ -254,7 +299,7 @@ export function ExcerptDialog({ target, lastBook, onClose, onCreated }: ExcerptD
           {(previewUrl || editing?.image_key) && (
             <img
               className="excerpts-photo"
-              src={previewUrl ?? excerptImageUrl(editing?.id ?? "")}
+              src={previewUrl ?? excerptImageUrl(editing?.image_key ?? "")}
               alt=""
             />
           )}
@@ -292,6 +337,14 @@ export function ExcerptDialog({ target, lastBook, onClose, onCreated }: ExcerptD
                 >
                   {t("excerpts.splitHint")}
                 </Text>
+                {tooManySplits && (
+                  <Text
+                    size="1"
+                    color="red"
+                  >
+                    {t("excerpts.tooMany")}
+                  </Text>
+                )}
                 {splitChoices.map((choice, index) => (
                   <Text
                     key={index}
@@ -353,7 +406,7 @@ export function ExcerptDialog({ target, lastBook, onClose, onCreated }: ExcerptD
           </Dialog.Close>
           <Button
             loading={saveMutation.isPending}
-            disabled={splitChoices ? selectedSplitTexts?.length === 0 : !draft.text.trim()}
+            disabled={saveDisabled}
             onClick={handleSave}
           >
             {t("excerpts.save")}

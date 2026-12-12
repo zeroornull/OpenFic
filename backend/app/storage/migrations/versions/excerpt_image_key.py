@@ -1,14 +1,14 @@
 """Add the stored photo key to excerpts.
 
-Revision ID: 1033
-Revises: 1032
+Revision ID: excerpt_image_key
+Revises: excerpt_tables
 """
 
 from alembic import op
 import sqlalchemy as sa
 
-revision = "1033"
-down_revision = "1032"
+revision = "excerpt_image_key"
+down_revision = "excerpt_tables"
 branch_labels = None
 depends_on = None
 

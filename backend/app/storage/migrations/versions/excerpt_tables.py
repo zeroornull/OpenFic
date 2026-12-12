@@ -1,13 +1,13 @@
 """Add excerpts.
 
-Revision ID: 1032
+Revision ID: excerpt_tables
 Revises: 1031
 """
 
 from alembic import op
 import sqlalchemy as sa
 
-revision = "1032"
+revision = "excerpt_tables"
 down_revision = "1031"
 branch_labels = None
 depends_on = None

@@ -86,8 +86,21 @@ export type ExcerptInput = Pick<
   "text" | "book_title" | "author" | "comment" | "image_key"
 >;
 
-export function excerptImageUrl(id: string): string {
-  return `${getApiBaseUrl()}/excerpts/${id}/image`;
+export function excerptErrorMessage(error: unknown, fallback: string): string {
+  if (axios.isAxiosError<{ detail?: unknown }>(error)) {
+    const detail = error.response?.data?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+  }
+  return fallback;
+}
+
+function excerptPhotoPath(imageKey: string): string {
+  const encoded = imageKey.split("/").map(encodeURIComponent).join("/");
+  return `/excerpts/images/${encoded}`;
+}
+
+export function excerptImageUrl(imageKey: string): string {
+  return `${getApiBaseUrl()}${excerptPhotoPath(imageKey)}`;
 }
 
 export async function fetchExcerpts(q: string): Promise<Excerpt[]> {
@@ -115,17 +128,23 @@ export async function deleteExcerpt(id: string): Promise<void> {
   await apiClient.delete(`/excerpts/${id}`);
 }
 
-export async function recognizeExcerptPhoto(
-  file: File,
-): Promise<{ image_key: string; text: string }> {
+async function postExcerptPhoto<T>(path: string, file: File, timeout: number): Promise<T> {
   const body = new FormData();
   body.append("file", file);
-  const response = await apiClient.post<{ image_key: string; text: string }>(
-    "/excerpts/recognize",
-    body,
-    { headers: { "Content-Type": "multipart/form-data" }, timeout: 180000 },
-  );
+  const response = await apiClient.post<T>(path, body, { timeout });
   return response.data;
+}
+
+export async function recognizeExcerptPhoto(file: File): Promise<{ text: string }> {
+  return postExcerptPhoto<{ text: string }>("/excerpts/recognize", file, 610000);
+}
+
+export async function uploadExcerptPhoto(file: File): Promise<{ image_key: string }> {
+  return postExcerptPhoto<{ image_key: string }>("/excerpts/photos", file, 120000);
+}
+
+export async function deleteExcerptPhoto(imageKey: string): Promise<void> {
+  await apiClient.delete(excerptPhotoPath(imageKey));
 }
 
 let isAuthenticationRedirecting = false;

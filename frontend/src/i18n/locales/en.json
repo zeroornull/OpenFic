@@ -142,7 +142,10 @@
     "delete": "Delete",
     "deleteConfirm": "Delete this excerpt?",
     "edit": "Edit",
-    "saveFailed": "Couldn't save. Please try again."
+    "saveFailed": "Couldn't save. Please try again.",
+    "tooMany": "Select at most 50 sentences.",
+    "photoUnsupported": "This image can't be opened. Use a JPG or PNG.",
+    "photoTooLarge": "The photo is still over 8MB after shrinking."
   },
   "projects": {
     "newProject": "New Project",

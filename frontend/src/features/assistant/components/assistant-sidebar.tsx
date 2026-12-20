@@ -1,12 +1,14 @@
 import NumberFlow from "@number-flow/react";
 import { Box, Flex, IconButton, Text, Tooltip } from "@radix-ui/themes";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isAxiosError } from "axios";
 import {
   ArrowBigDown,
   ArrowBigUp,
   ArrowDown,
   ArrowLeft,
   FileDiff,
+  GitFork,
   History,
   Layers2,
   ListChevronsDownUp,
@@ -19,12 +21,20 @@ import {
   useCallback,
   useRef,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useImperativeHandle,
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { CircularProgress, ConfirmDialog, Spinner, toast, getModelValue } from "@/components";
+import {
+  CircularProgress,
+  ConfirmDialog,
+  Spinner,
+  toast,
+  getModelValue,
+  type ModelIdSelectOption,
+} from "@/components";
 import { AgentBrandIcon } from "@/components/agent-brand-icon";
 import { useAppShell } from "@/features/app-shell";
 import { appendMentionMarkup } from "@/features/assistant/lib/mention-text";
@@ -82,11 +92,13 @@ import { buildAgentMessagesFromTaskMessages } from "../lib/task-message-agent-ma
 import { AgentInput, AgentMessages, useAgentSidebar } from "./agent";
 import { ActiveSubagentList } from "./agent/active-subagent-list";
 import { AgentSessionChangesDialog } from "./agent/agent-changes";
+import type { AgentComposerActions } from "./agent/agent-composer-editor";
 import { AgentMessagesLoading } from "./agent/agent-messages";
 import { AgentSpecialPanels } from "./agent/agent-special-panels";
 import { getAgentSpecialPanels } from "./agent/agent-special-panels-state";
 import { AllTasksPage } from "./tasks/all-tasks-page";
 import { RecentTasksCard } from "./tasks/recent-tasks-card";
+import { TaskRenameInput } from "./tasks/task-rename-input";
 
 interface AssistantSidebarProps {
   projectId: string;
@@ -97,8 +109,10 @@ interface AssistantSidebarProps {
   isMobileOverlay?: boolean;
 }
 
+export type AssistantQuotePosition = "end" | "last-caret";
+
 export interface AssistantSidebarHandle {
-  appendToComposer: (markup: string) => void;
+  appendToComposer: (markup: string, options?: { position?: AssistantQuotePosition }) => void;
 }
 
 const ASSISTANT_MODEL_STORAGE_KEY = "openfic.agent.selectedModelId";
@@ -199,25 +213,89 @@ function buildSubagentChanges(
   };
 }
 
-function getStoredReasoningEffort(modelId: string): ReasoningEffort | null {
-  if (typeof window === "undefined" || !modelId) return null;
+interface SessionComposerOptions {
+  sessionId: string;
+  agentKey: string | null;
+  modelId: string | null;
+  reasoningEffort: ReasoningEffort | null;
+}
+
+function parseStoredReasoningEffort(value: unknown): ReasoningEffort | null {
+  if (typeof value !== "string") return null;
+  if (value === "off" || REASONING_EFFORT_VALUES.includes(value as ReasoningEffort)) {
+    return normalizeReasoningEffort(value);
+  }
+  return null;
+}
+
+function readStoredReasoningEfforts(): Record<string, ReasoningEffort> {
+  if (typeof window === "undefined") return {};
   try {
-    const stored = JSON.parse(
+    const raw = JSON.parse(
       window.localStorage.getItem(ASSISTANT_REASONING_EFFORT_STORAGE_KEY) ?? "{}",
-    ) as Record<string, string>;
-    const value = stored[modelId];
-    if (value === "off" || REASONING_EFFORT_VALUES.includes(value as ReasoningEffort)) {
-      return normalizeReasoningEffort(value);
+    ) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const parsed: Record<string, ReasoningEffort> = {};
+    for (const [modelId, value] of Object.entries(raw)) {
+      const normalized = parseStoredReasoningEffort(value);
+      if (normalized) parsed[modelId] = normalized;
     }
-    return null;
+    return parsed;
   } catch {
-    return null;
+    return {};
   }
 }
 
-function getInitialReasoningEffort(modelId: string, settings?: Settings): ReasoningEffort {
-  const stored = getStoredReasoningEffort(modelId);
-  if (stored) return stored;
+function extractSessionComposerOptions(
+  sessionId: string,
+  state: Record<string, unknown> | undefined,
+): SessionComposerOptions | null {
+  if (!state) return null;
+  const agentKey = typeof state.agent_key === "string" && state.agent_key ? state.agent_key : null;
+  const modelId =
+    typeof state.model_record_id === "string" && state.model_record_id
+      ? state.model_record_id
+      : null;
+  const reasoningEffort = parseStoredReasoningEffort(state.reasoning_effort);
+  if (!agentKey && !modelId && !reasoningEffort) return null;
+  return {
+    sessionId,
+    agentKey,
+    modelId,
+    reasoningEffort,
+  };
+}
+
+function resolveEffectiveModelId(
+  llmModelOptions: ModelIdSelectOption[],
+  sessionModelId: string | null | undefined,
+  selectedModelId: string,
+  defaultModelId: string | undefined,
+): string {
+  if (sessionModelId && llmModelOptions.some((model) => getModelValue(model) === sessionModelId)) {
+    return sessionModelId;
+  }
+  if (
+    selectedModelId &&
+    llmModelOptions.some((model) => getModelValue(model) === selectedModelId)
+  ) {
+    return selectedModelId;
+  }
+  if (defaultModelId && llmModelOptions.some((model) => getModelValue(model) === defaultModelId)) {
+    return defaultModelId;
+  }
+  if (llmModelOptions.length > 0) return getModelValue(llmModelOptions[0]);
+  return "";
+}
+
+function getInitialReasoningEffort(
+  modelId: string,
+  settings: Settings | undefined,
+  storedEfforts: Record<string, ReasoningEffort>,
+): ReasoningEffort {
+  if (modelId && storedEfforts[modelId]) {
+    return storedEfforts[modelId];
+  }
   if (modelId && modelId === settings?.defaultModel) {
     return settings.defaultModelReasoningEffort;
   }
@@ -338,6 +416,11 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
       if (typeof window === "undefined") return "";
       return window.localStorage.getItem(ASSISTANT_AGENT_STORAGE_KEY) ?? "";
     });
+    const [storedReasoningEfforts, setStoredReasoningEfforts] = useState<
+      Record<string, ReasoningEffort>
+    >(() => readStoredReasoningEfforts());
+    const [sessionComposerOptions, setSessionComposerOptions] =
+      useState<SessionComposerOptions | null>(null);
     const [conversationState, setConversationState] = useState<AssistantConversationStackState>(
       () => createConversationStackState(""),
     );
@@ -412,6 +495,15 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
     const [historyStatusHost, setHistoryStatusHost] = useState<HTMLDivElement | null>(null);
     const [currentTaskTitle, setCurrentTaskTitle] = useState<string>("");
     const [currentTaskId, setCurrentTaskId] = useState<string | null>(null);
+    const currentTaskIdRef = useRef<string | null>(null);
+    const taskRenameSeqRef = useRef<Map<string, number>>(new Map());
+    useLayoutEffect(() => {
+      currentTaskIdRef.current = currentTaskId;
+    }, [currentTaskId]);
+    const [forkedFromTaskId, setForkedFromTaskId] = useState<string | null>(null);
+    const [forkedFromTaskTitle, setForkedFromTaskTitle] = useState<string | null>(null);
+    const [isEditingTaskTitle, setIsEditingTaskTitle] = useState(false);
+    const [isSavingTaskTitle, setIsSavingTaskTitle] = useState(false);
     const [summaryWarningOpen, setSummaryWarningOpen] = useState(false);
     const [sessionTotalUsage, setSessionTotalUsage] = useState<SessionTotalUsageState>(() =>
       createSessionTotalUsageState(),
@@ -446,6 +538,10 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
     );
 
     const effectiveAgentKey = useMemo(() => {
+      if (sessionComposerOptions?.agentKey) {
+        const matched = primaryAgents.find((d) => d.key === sessionComposerOptions.agentKey);
+        if (matched) return matched.key;
+      }
       if (selectedAgentKey) {
         const matched = primaryAgents.find((d) => d.key === selectedAgentKey);
         if (matched) return matched.key;
@@ -454,7 +550,7 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
       if (fallback) return fallback.key;
       if (primaryAgents.length > 0) return primaryAgents[0].key;
       return "";
-    }, [selectedAgentKey, primaryAgents]);
+    }, [sessionComposerOptions?.agentKey, selectedAgentKey, primaryAgents]);
 
     const { data: settings } = useQuery({
       queryKey: ["settings"],
@@ -476,41 +572,72 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
         },
       });
 
-    const effectiveModelId = useMemo(() => {
-      if (
-        selectedModelId &&
-        llmModelOptions.some((model) => getModelValue(model) === selectedModelId)
-      ) {
-        return selectedModelId;
-      }
-      const defaultModelId = settings?.defaultModel;
-      if (
-        defaultModelId &&
-        llmModelOptions.some((model) => getModelValue(model) === defaultModelId)
-      ) {
-        return defaultModelId;
-      }
-      if (llmModelOptions.length > 0) return getModelValue(llmModelOptions[0]);
-      return "";
-    }, [selectedModelId, llmModelOptions, settings?.defaultModel]);
+    const effectiveModelId = useMemo(
+      () =>
+        resolveEffectiveModelId(
+          llmModelOptions,
+          sessionComposerOptions?.modelId,
+          selectedModelId,
+          settings?.defaultModel,
+        ),
+      [sessionComposerOptions?.modelId, selectedModelId, llmModelOptions, settings?.defaultModel],
+    );
 
     const currentModel = useMemo(
       () => llmModelOptions.find((model) => getModelValue(model) === effectiveModelId),
       [effectiveModelId, llmModelOptions],
     );
-    const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() =>
-      getInitialReasoningEffort(effectiveModelId, settings),
-    );
+    const reasoningEffort = useMemo<ReasoningEffort>(() => {
+      if (
+        sessionComposerOptions?.reasoningEffort &&
+        sessionComposerOptions.modelId &&
+        sessionComposerOptions.modelId === effectiveModelId
+      ) {
+        return sessionComposerOptions.reasoningEffort;
+      }
+      return getInitialReasoningEffort(effectiveModelId, settings, storedReasoningEfforts);
+    }, [
+      effectiveModelId,
+      sessionComposerOptions?.modelId,
+      sessionComposerOptions?.reasoningEffort,
+      settings,
+      storedReasoningEfforts,
+    ]);
+    const latestComposerSelectionRef = useRef<{
+      agentKey: string;
+      modelId: string;
+      reasoningEffort: ReasoningEffort | null;
+    }>({
+      agentKey: effectiveAgentKey,
+      modelId: effectiveModelId,
+      reasoningEffort,
+    });
+    useLayoutEffect(() => {
+      latestComposerSelectionRef.current = {
+        agentKey: effectiveAgentKey,
+        modelId: effectiveModelId,
+        reasoningEffort,
+      };
+    }, [effectiveAgentKey, effectiveModelId, reasoningEffort]);
     const isToolApprovalBypassEnabled = settings?.agentBypassToolApproval ?? false;
     const agentSidebarRef = useRef<ReturnType<typeof useAgentSidebar> | null>(null);
     const taskLoadGenerationRef = useRef(0);
+    const composerActionsRef = useRef<AgentComposerActions | null>(null);
+    const isViewingSubagentRef = useRef(false);
 
     useImperativeHandle(
       ref,
       () => ({
-        appendToComposer(markup: string) {
+        appendToComposer(markup: string, options?: { position?: AssistantQuotePosition }) {
           if (!markup.trim()) return;
           setView("tasks");
+          if (
+            options?.position === "last-caret" &&
+            !isViewingSubagentRef.current &&
+            composerActionsRef.current?.insertMarkup(markup, "last-caret")
+          ) {
+            return;
+          }
           setInputValue((current) => appendMentionMarkup(current, markup));
         },
       }),
@@ -529,21 +656,8 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
       }
     }, [selectedAgentKey]);
 
-    useEffect(() => {
-      setReasoningEffort(getInitialReasoningEffort(effectiveModelId, settings));
-    }, [
-      effectiveModelId,
-      settings?.defaultModel,
-      settings?.defaultModelReasoningEffort,
-      settings?.lightModel,
-      settings?.lightModelReasoningEffort,
-      settings,
-    ]);
-
-    const handleAgentTaskTitleUpdated = useCallback(
+    const updateTaskTitleCache = useCallback(
       (taskId: string, title: string, updatedAt?: string) => {
-        setCurrentTaskId(taskId);
-        setCurrentTaskTitle(title);
         queryClient.setQueriesData({ queryKey: ["tasks", projectId], exact: false }, (current) => {
           if (!current || typeof current !== "object" || !("items" in current)) return current;
           const response = current as { items: TaskListItem[]; total: number };
@@ -568,6 +682,15 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
       [projectId, queryClient],
     );
 
+    const handleAgentTaskTitleUpdated = useCallback(
+      (taskId: string, title: string, updatedAt?: string) => {
+        setCurrentTaskId(taskId);
+        setCurrentTaskTitle(title);
+        updateTaskTitleCache(taskId, title, updatedAt);
+      },
+      [updateTaskTitleCache],
+    );
+
     const handleAgentForkCreated = useCallback(
       async (response: AgentForkResponse) => {
         const generation = ++taskLoadGenerationRef.current;
@@ -584,6 +707,8 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
             tokenCache: fullTask.tokenCache,
             cost: fullTask.cost,
             contextInputTokens: fullTask.contextInputTokens,
+            forkedFromTaskId: fullTask.forkedFromTaskId ?? null,
+            forkedFromTaskTitle: fullTask.forkedFromTaskTitle ?? null,
             isRunning: fullTask.isRunning,
             isFavorited: fullTask.isFavorited,
             createdAt: fullTask.createdAt,
@@ -611,8 +736,19 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
           });
           setView("tasks");
           setIsLoadingTask(false);
+          setIsEditingTaskTitle(false);
+          setIsSavingTaskTitle(false);
           setCurrentTaskId(fullTask.id);
           setCurrentTaskTitle(fullTask.title);
+          setForkedFromTaskId(fullTask.forkedFromTaskId ?? null);
+          setForkedFromTaskTitle(fullTask.forkedFromTaskTitle ?? null);
+          const latestSelection = latestComposerSelectionRef.current;
+          setSessionComposerOptions({
+            sessionId,
+            agentKey: latestSelection.agentKey || null,
+            modelId: latestSelection.modelId || null,
+            reasoningEffort: latestSelection.reasoningEffort,
+          });
           setSessionTotalUsage({
             sessionId,
             taskId: fullTask.id,
@@ -646,8 +782,20 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
 
     const handleAgentSessionCreated = useCallback(
       (response: AgentSessionCreateResponse) => {
+        taskLoadGenerationRef.current += 1;
+        setIsEditingTaskTitle(false);
+        setIsSavingTaskTitle(false);
         setCurrentTaskId(response.task_id);
         setCurrentTaskTitle(response.task_title);
+        setForkedFromTaskId(null);
+        setForkedFromTaskTitle(null);
+        const latestSelection = latestComposerSelectionRef.current;
+        setSessionComposerOptions({
+          sessionId: response.session_id,
+          agentKey: latestSelection.agentKey || null,
+          modelId: latestSelection.modelId || null,
+          reasoningEffort: latestSelection.reasoningEffort,
+        });
         setSessionTotalUsage(createSessionTotalUsageState(response.session_id, response.task_id));
         setConversationUsageBySession((current) => ({
           ...current,
@@ -726,6 +874,7 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
       [conversationState],
     );
     const isViewingSubagent = currentConversation?.kind === "subagent";
+    isViewingSubagentRef.current = isViewingSubagent;
     const projectedSubagentSpecialPanels = useMemo(() => {
       if (isViewingSubagent) return [];
       const approvalMessages = activeSubagents.reduce<AgentMessage[]>((result, subagent) => {
@@ -773,6 +922,7 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
       onTaskUsageSnapshot: handleTaskUsageSnapshot,
       onTaskUsageDelta: handleTaskUsageDelta,
       onTaskTitleUpdated: handleAgentTaskTitleUpdated,
+      currentTaskTitle,
       onForkCreated: handleAgentForkCreated,
       onSessionCreated: handleAgentSessionCreated,
       projectedSpecialPanels: projectedSubagentSpecialPanels,
@@ -899,14 +1049,19 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
         setInputValue("");
         setView("tasks");
         setIsLoadingTask(false);
+        setIsEditingTaskTitle(false);
+        setIsSavingTaskTitle(false);
         setCurrentTaskId(null);
         setCurrentTaskTitle("");
+        setForkedFromTaskId(null);
+        setForkedFromTaskTitle(null);
         setSummaryWarningOpen(false);
         pendingSendActionRef.current = null;
         setConversationState(createConversationStackState(""));
         setActiveSubagents([]);
         setSessionTotalUsage(createSessionTotalUsageState());
         setConversationUsageBySession({});
+        setSessionComposerOptions(null);
       });
       return () => {
         cancelled = true;
@@ -998,6 +1153,7 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
             const taskId = event.task_id;
             const title = event.title;
             if (taskId === currentTaskId) setCurrentTaskTitle(title);
+            if (taskId === forkedFromTaskId) setForkedFromTaskTitle(title);
             queryClient.setQueriesData(
               { queryKey: ["tasks", projectId], exact: false },
               (current) => {
@@ -1054,21 +1210,23 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
         },
       );
       return () => subscription.close();
-    }, [currentTaskId, projectId, queryClient]);
+    }, [currentTaskId, forkedFromTaskId, projectId, queryClient]);
 
     const loadTaskById = useCallback(
       async (
         taskId: string,
         options: {
           initialTask?: TaskListItem;
+          onNotFound?: () => void;
         } = {},
       ): Promise<boolean> => {
         const generation = ++taskLoadGenerationRef.current;
         agentSidebar.invalidatePagination();
         sessionEntryRequestedRef.current = false;
+        setIsEditingTaskTitle(false);
+        setIsSavingTaskTitle(false);
         setView("tasks");
         setIsLoadingTask(true);
-        setActiveSubagents([]);
 
         try {
           const bundle = await loadAgentTaskBundle(taskId, {
@@ -1096,6 +1254,8 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
             tokenCache: fullTask.tokenCache,
             cost: fullTask.cost,
             contextInputTokens: fullTask.contextInputTokens,
+            forkedFromTaskId: fullTask.forkedFromTaskId ?? null,
+            forkedFromTaskTitle: fullTask.forkedFromTaskTitle ?? null,
             isRunning: fullTask.isRunning,
             isFavorited: fullTask.isFavorited,
             createdAt: fullTask.createdAt,
@@ -1109,6 +1269,19 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
           );
 
           const isRemoteRunning = bundle.sessionState?.isRunning ?? false;
+          const restoredComposerOptions = extractSessionComposerOptions(
+            sessionId,
+            bundle.sessionState?.state,
+          );
+          const targetModelId = resolveEffectiveModelId(
+            llmModelOptions,
+            restoredComposerOptions?.modelId,
+            selectedModelId,
+            settings?.defaultModel,
+          );
+          const targetModelOption = llmModelOptions.find(
+            (model) => getModelValue(model) === targetModelId,
+          );
 
           agentSidebar.loadSession(sessionId, agentMessages, {
             taskId: fullTask.id,
@@ -1129,9 +1302,12 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
                 : undefined,
             initialChanges: bundle.sessionChanges,
           });
+          setSessionComposerOptions(restoredComposerOptions);
           setActiveSubagents(bundle.activeSubagentRows);
           setCurrentTaskId(fullTask.id);
           setCurrentTaskTitle(fullTask.title);
+          setForkedFromTaskId(fullTask.forkedFromTaskId ?? null);
+          setForkedFromTaskTitle(fullTask.forkedFromTaskTitle ?? null);
           setConversationState((current) => {
             const synced = syncParentConversationState(current, sessionId);
             const parentEntry = synced.entries[0];
@@ -1159,21 +1335,24 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
             ...current,
             [sessionId]: buildTaskConversationUsage(
               fullTask,
-              currentModel?.contextWindow ?? DEFAULT_CONTEXT_LENGTH,
+              targetModelOption?.contextWindow ?? DEFAULT_CONTEXT_LENGTH,
             ),
           }));
 
           sessionEntryRequestedRef.current = Boolean(options.initialTask);
           setIsLoadingTask(false);
           return true;
-        } catch {
+        } catch (error) {
           if (generation !== taskLoadGenerationRef.current) return false;
+          if (isAxiosError(error) && error.response?.status === 404) {
+            options.onNotFound?.();
+          }
           setIsLoadingTask(false);
           toast.error(t("writing.aiSidebar.taskLoadFailed"));
           return false;
         }
       },
-      [agentSidebar, currentModel?.contextWindow, t],
+      [agentSidebar, llmModelOptions, selectedModelId, settings?.defaultModel, t],
     );
 
     const loadTask = useCallback(
@@ -1211,19 +1390,81 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
 
     const handleRenameTask = useCallback(
       async (taskId: string, title: string) => {
+        const nextSeq = (taskRenameSeqRef.current.get(taskId) ?? 0) + 1;
+        taskRenameSeqRef.current.set(taskId, nextSeq);
         await updateTaskMutation.mutateAsync({
           taskId,
           data: { title },
         });
+        if (
+          taskRenameSeqRef.current.get(taskId) === nextSeq &&
+          currentTaskIdRef.current === taskId
+        ) {
+          setCurrentTaskTitle(title);
+        }
       },
       [updateTaskMutation],
     );
+
+    const handleCommitHeaderTitleEdit = useCallback(
+      async (nextTitle: string) => {
+        const trimmedTitle = nextTitle.trim();
+        const submittedTaskId = currentTaskId;
+        const submittedGeneration = taskLoadGenerationRef.current;
+        if (!submittedTaskId || !trimmedTitle || trimmedTitle === currentTaskTitle) {
+          setIsEditingTaskTitle(false);
+          return;
+        }
+        setIsSavingTaskTitle(true);
+        try {
+          const renamePromise = handleRenameTask(submittedTaskId, trimmedTitle);
+          const submittedRenameSeq = taskRenameSeqRef.current.get(submittedTaskId);
+          await renamePromise;
+          if (taskRenameSeqRef.current.get(submittedTaskId) !== submittedRenameSeq) {
+            return;
+          }
+          if (taskLoadGenerationRef.current === submittedGeneration) {
+            handleAgentTaskTitleUpdated(submittedTaskId, trimmedTitle);
+          } else {
+            updateTaskTitleCache(submittedTaskId, trimmedTitle);
+            if (currentTaskIdRef.current === submittedTaskId) {
+              setCurrentTaskTitle(trimmedTitle);
+            }
+          }
+        } catch {
+          // useUpdateTask already surfaces the error toast.
+        } finally {
+          if (taskLoadGenerationRef.current === submittedGeneration) {
+            setIsSavingTaskTitle(false);
+            setIsEditingTaskTitle(false);
+          }
+        }
+      },
+      [
+        currentTaskId,
+        currentTaskTitle,
+        handleAgentTaskTitleUpdated,
+        handleRenameTask,
+        updateTaskTitleCache,
+      ],
+    );
+
+    const handleJumpToForkSource = useCallback(() => {
+      if (!forkedFromTaskId || isLoadingTask) return;
+      const targetId = forkedFromTaskId;
+      void loadTaskById(targetId, {
+        onNotFound: () => {
+          setForkedFromTaskId((current) => (current === targetId ? null : current));
+        },
+      });
+    }, [forkedFromTaskId, isLoadingTask, loadTaskById]);
 
     const backToTaskList = useCallback(() => {
       sessionEntryRequestedRef.current = false;
       taskLoadGenerationRef.current += 1;
       setSessionTotalUsage(createSessionTotalUsageState());
       setConversationUsageBySession({});
+      setSessionComposerOptions(null);
 
       agentSidebar.resetSession();
 
@@ -1231,8 +1472,12 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
       setActiveSubagents([]);
       setView("tasks");
       setIsLoadingTask(false);
+      setIsEditingTaskTitle(false);
+      setIsSavingTaskTitle(false);
       setCurrentTaskId(null);
       setCurrentTaskTitle("");
+      setForkedFromTaskId(null);
+      setForkedFromTaskTitle(null);
       void refetchRecentTasks();
     }, [agentSidebar, refetchRecentTasks]);
 
@@ -1362,33 +1607,72 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
     }, [canOpenSessionChanges]);
 
     const handleModelChange = useCallback((nextModelId: string) => {
+      latestComposerSelectionRef.current = {
+        ...latestComposerSelectionRef.current,
+        modelId: nextModelId,
+        reasoningEffort: null,
+      };
       setSelectedModelId(nextModelId);
+      setSessionComposerOptions((current) => {
+        const sessionId = current?.sessionId ?? agentSidebarRef.current?.sessionId;
+        if (!sessionId) return null;
+        return {
+          sessionId,
+          agentKey: current?.agentKey ?? null,
+          modelId: nextModelId,
+          reasoningEffort: null,
+        };
+      });
       window.localStorage.setItem(ASSISTANT_MODEL_STORAGE_KEY, nextModelId);
     }, []);
 
     const handleReasoningEffortChange = useCallback(
       (nextReasoningEffort: ReasoningEffort) => {
         if (!effectiveModelId) return;
-        setReasoningEffort(nextReasoningEffort);
-        const stored = (() => {
-          try {
-            return JSON.parse(
-              window.localStorage.getItem(ASSISTANT_REASONING_EFFORT_STORAGE_KEY) ?? "{}",
-            ) as Record<string, ReasoningEffort>;
-          } catch {
-            return {};
-          }
-        })();
+        latestComposerSelectionRef.current = {
+          ...latestComposerSelectionRef.current,
+          modelId: effectiveModelId,
+          reasoningEffort: nextReasoningEffort,
+        };
+        setSessionComposerOptions((current) => {
+          const sessionId = current?.sessionId ?? agentSidebarRef.current?.sessionId;
+          if (!sessionId) return null;
+          return {
+            sessionId,
+            agentKey: current?.agentKey ?? null,
+            modelId: effectiveModelId,
+            reasoningEffort: nextReasoningEffort,
+          };
+        });
+        const nextStoredEfforts = {
+          ...readStoredReasoningEfforts(),
+          [effectiveModelId]: nextReasoningEffort,
+        };
+        setStoredReasoningEfforts(nextStoredEfforts);
         window.localStorage.setItem(
           ASSISTANT_REASONING_EFFORT_STORAGE_KEY,
-          JSON.stringify({ ...stored, [effectiveModelId]: nextReasoningEffort }),
+          JSON.stringify(nextStoredEfforts),
         );
       },
       [effectiveModelId],
     );
 
     const handleAgentChange = useCallback((nextAgentKey: string) => {
+      latestComposerSelectionRef.current = {
+        ...latestComposerSelectionRef.current,
+        agentKey: nextAgentKey,
+      };
       setSelectedAgentKey(nextAgentKey);
+      setSessionComposerOptions((current) => {
+        const sessionId = current?.sessionId ?? agentSidebarRef.current?.sessionId;
+        if (!sessionId) return null;
+        return {
+          sessionId,
+          agentKey: nextAgentKey,
+          modelId: current?.modelId ?? null,
+          reasoningEffort: current?.reasoningEffort ?? null,
+        };
+      });
       window.localStorage.setItem(ASSISTANT_AGENT_STORAGE_KEY, nextAgentKey);
     }, []);
 
@@ -1419,6 +1703,8 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
         if (!parentConversationSessionId) return;
         taskLoadGenerationRef.current += 1;
         agentSidebarRef.current?.invalidatePagination();
+        setIsEditingTaskTitle(false);
+        setIsSavingTaskTitle(false);
         setView("tasks");
         setConversationState((current) =>
           openSubagentConversation(current, parentConversationSessionId, subagent),
@@ -1493,6 +1779,36 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
       ? t("writing.aiSidebar.returnToPrimary")
       : t("common.back");
     const handleHeaderBack = isViewingSubagent ? handleReturnToPrimary : backToTaskList;
+    const isForkedSession = Boolean(forkedFromTaskId || forkedFromTaskTitle);
+    const forkSourceLabel = forkedFromTaskTitle?.trim() || t("assistant.taskFallbackTitle");
+    const forkTooltipText = t("assistant.forkedFrom", { title: forkSourceLabel });
+    const displayTaskTitle = currentTaskTitle || t("assistant.taskFallbackTitle");
+    const canEditTaskTitle = Boolean(currentTaskId) && !isViewingSubagent && !isLoadingTask;
+    const forkTooltipContent = (
+      <span
+        className={
+          forkedFromTaskId
+            ? "ai-sidebar-fork-tooltip ai-sidebar-fork-tooltip--interactive"
+            : "ai-sidebar-fork-tooltip"
+        }
+        onClick={
+          forkedFromTaskId
+            ? (event) => {
+                event.stopPropagation();
+                handleJumpToForkSource();
+              }
+            : undefined
+        }
+      >
+        <span className="ai-sidebar-fork-tooltip-text">{forkTooltipText}</span>
+        {forkedFromTaskId ? (
+          <SquareArrowOutUpRight
+            size={12}
+            aria-hidden="true"
+          />
+        ) : null}
+      </span>
+    );
 
     return (
       <Flex
@@ -1538,6 +1854,7 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
                   color="gray"
                   highContrast
                   size="1"
+                  className="ai-sidebar-task-back-button"
                   onClick={handleHeaderBack}
                   aria-label={headerBackLabel}
                 >
@@ -1566,14 +1883,77 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
                     </Text>
                   </Flex>
                 ) : (
-                  <Text
-                    size="2"
-                    weight="medium"
-                    title={currentTaskTitle || t("assistant.taskFallbackTitle")}
-                    className="ai-sidebar-task-title"
+                  <Flex
+                    align="center"
+                    className="ai-sidebar-task-title-group"
                   >
-                    {currentTaskTitle || t("assistant.taskFallbackTitle")}
-                  </Text>
+                    {isEditingTaskTitle && canEditTaskTitle ? (
+                      <TaskRenameInput
+                        key={currentTaskId ?? "active-task-title"}
+                        initialValue={currentTaskTitle}
+                        disabled={isSavingTaskTitle}
+                        className="ai-sidebar-task-title-input"
+                        ariaLabel={t("assistant.renameTaskTitleLabel")}
+                        onConfirm={handleCommitHeaderTitleEdit}
+                        onCancel={() => setIsEditingTaskTitle(false)}
+                      />
+                    ) : canEditTaskTitle ? (
+                      <button
+                        type="button"
+                        className="ai-sidebar-task-title-button"
+                        title={displayTaskTitle}
+                        aria-label={t("assistant.renameTaskTitleAction", {
+                          title: displayTaskTitle,
+                        })}
+                        onClick={() => setIsEditingTaskTitle(true)}
+                      >
+                        <Text
+                          size="2"
+                          weight="medium"
+                          className="ai-sidebar-task-title"
+                        >
+                          {displayTaskTitle}
+                        </Text>
+                      </button>
+                    ) : (
+                      <Text
+                        size="2"
+                        weight="medium"
+                        title={displayTaskTitle}
+                        className="ai-sidebar-task-title"
+                      >
+                        {displayTaskTitle}
+                      </Text>
+                    )}
+                    {isForkedSession ? (
+                      <Tooltip content={forkTooltipContent}>
+                        {forkedFromTaskId ? (
+                          <button
+                            type="button"
+                            className="ai-sidebar-fork-badge ai-sidebar-fork-badge--interactive"
+                            onClick={handleJumpToForkSource}
+                            aria-label={forkTooltipText}
+                          >
+                            <GitFork
+                              size={13}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        ) : (
+                          <span
+                            className="ai-sidebar-fork-badge"
+                            role="img"
+                            aria-label={forkTooltipText}
+                          >
+                            <GitFork
+                              size={13}
+                              aria-hidden="true"
+                            />
+                          </span>
+                        )}
+                      </Tooltip>
+                    ) : null}
+                  </Flex>
                 )}
               </Flex>
 
@@ -1777,6 +2157,7 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
               void refetchRecentTasks();
             }}
             onTaskClick={loadTask}
+            onRenameTask={handleRenameTask}
           />
         ) : (
           <>
@@ -1797,31 +2178,55 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
               {isLoadingTask ||
               (shouldShowSubagentConversation &&
                 subagentSession.isLoading) ? null : shouldShowSubagentConversation ? (
-                <AgentMessages
-                  messages={subagentSession.messages}
-                  onLoadingChange={setIsMessagesLoading}
-                  historyStatusHost={historyStatusHost}
-                  onLoadEarlier={subagentSession.loadEarlier}
-                  isLoadingEarlier={subagentSession.isLoadingEarlier}
-                  messagesHasMore={subagentSession.messagesHasMore}
-                  hasEarlierError={subagentSession.hasEarlierError}
-                  historyGeneration={subagentSession.generation}
-                  isRunning={subagentSession.isRunning}
-                  isRollbacking={false}
-                  status={subagentSession.status}
-                  currentStage={subagentSession.currentStage}
-                  scrollToBottomKey={
+                <div
+                  style={{ display: "contents" }}
+                  data-plugin-selection-subagent-run-id={
                     currentConversation?.kind === "subagent"
-                      ? currentConversation.childRunId + `:${subagentSession.sessionLoadVersion}`
+                      ? currentConversation.childRunId
                       : undefined
                   }
-                  onRollback={async () => null}
-                  onAbortRetry={subagentSession.cancelSession}
-                  changes={currentSubagentChanges}
-                  onOpenChanges={handleOpenChangeSummary}
-                  onAtBottomChange={setIsMessagesAtBottom}
-                  scrollToBottomFnRef={scrollToBottomFnRef}
-                />
+                  data-plugin-selection-subagent-thread-id={
+                    currentConversation?.kind === "subagent"
+                      ? currentConversation.childThreadId
+                      : undefined
+                  }
+                  data-plugin-selection-subagent-agent-key={
+                    subagentSession.session?.agentKey ??
+                    currentSubagentSnapshot?.agentKey ??
+                    undefined
+                  }
+                  data-plugin-selection-subagent-agent-number={
+                    subagentSession.session?.agentNumber ??
+                    currentSubagentSnapshot?.agentNumber ??
+                    undefined
+                  }
+                >
+                  <AgentMessages
+                    messages={subagentSession.messages}
+                    onLoadingChange={setIsMessagesLoading}
+                    historyStatusHost={historyStatusHost}
+                    onLoadEarlier={subagentSession.loadEarlier}
+                    isLoadingEarlier={subagentSession.isLoadingEarlier}
+                    messagesHasMore={subagentSession.messagesHasMore}
+                    hasEarlierError={subagentSession.hasEarlierError}
+                    historyGeneration={subagentSession.generation}
+                    isRunning={subagentSession.isRunning}
+                    isRollbacking={false}
+                    status={subagentSession.status}
+                    currentStage={subagentSession.currentStage}
+                    scrollToBottomKey={
+                      currentConversation?.kind === "subagent"
+                        ? currentConversation.childRunId + `:${subagentSession.sessionLoadVersion}`
+                        : undefined
+                    }
+                    onRollback={async () => null}
+                    onAbortRetry={subagentSession.cancelSession}
+                    changes={currentSubagentChanges}
+                    onOpenChanges={handleOpenChangeSummary}
+                    onAtBottomChange={setIsMessagesAtBottom}
+                    scrollToBottomFnRef={scrollToBottomFnRef}
+                  />
+                </div>
               ) : !hasActiveTask ? (
                 <RecentTasksCard
                   tasks={recentTasks}
@@ -1853,6 +2258,10 @@ export const AssistantSidebar = forwardRef<AssistantSidebarHandle, AssistantSide
 
             <AgentInput
               voiceScope={`${projectId}:${currentTaskId ?? "new"}:${agentSidebar.sessionId ?? "new"}`}
+              sessionKey={currentTaskId ?? "draft"}
+              onComposerActionsReady={(actions) => {
+                composerActionsRef.current = actions;
+              }}
               specialPanels={
                 isViewingSubagent ? (
                   <AgentSpecialPanels

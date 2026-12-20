@@ -96,7 +96,10 @@ from app.core.encryption import EncryptionService
 from app.core.errors import NotFoundError
 from app.core.ids import generate_id
 from app.models.services.openai_codex_service import OPENAI_CODEX_PROVIDER_TYPE
-from app.models.clients.model_params import normalize_reasoning_effort
+from app.models.clients.model_params import (
+    REASONING_EFFORT_VALUES,
+    normalize_reasoning_effort,
+)
 from app.models.repos import model_provider_repo, model_repo
 from app.models.services.model_provider_service import ModelProviderService
 from app.settings import settings
@@ -1104,7 +1107,11 @@ async def send_agent_message(
     registry = get_agent_run_registry()
     task = await task_service.get_task(session, runner.task_id)
     status_session_factory = _make_status_session_factory(session)
-    if _is_pending_agent_session_title(task.title):
+    if (
+        _is_pending_agent_session_title(task.title)
+        and not getattr(task, "forked_from_task_id", None)
+        and not getattr(task, "forked_from_task_title", None)
+    ):
         await enqueue_session_title_job(session, task, body.message)
         await background_service.commit_and_notify(session)
     async with _agent_session_lifecycle_lock(registry, session_id):
@@ -1547,6 +1554,17 @@ async def get_agent_session_state(
     agent_key = state_values.get("agent_key")
     if isinstance(agent_key, str) and agent_key:
         state_summary["agent_key"] = agent_key
+    model_config = state_values.get("model_config")
+    if isinstance(model_config, dict):
+        model_record_id = model_config.get("model_record_id")
+        if isinstance(model_record_id, str) and model_record_id:
+            state_summary["model_record_id"] = model_record_id
+        reasoning_effort = model_config.get("reasoning_effort")
+        if reasoning_effort == "off" or (
+            isinstance(reasoning_effort, str)
+            and reasoning_effort in REASONING_EFFORT_VALUES
+        ):
+            state_summary["reasoning_effort"] = normalize_reasoning_effort(reasoning_effort)
     revision_id = state_values.get("current_revision_id")
     state_summary["current_revision_id"] = revision_id if isinstance(revision_id, str) and revision_id else None
     is_cancelled = await _is_agent_session_cancelled(session, session_id)
@@ -1951,6 +1969,7 @@ async def fork_agent_session(
             source_session_id=session_id,
             source_revision_id=request.source_revision_id,
             model_config=model_config,
+            title=request.title,
         )
         runner = SessionRunner(
             session_id=result.session_id,
@@ -1968,6 +1987,8 @@ async def fork_agent_session(
             task_title=result.task.title,
             task_created_at=result.task.created_at.isoformat(),
             task_updated_at=result.task.updated_at.isoformat(),
+            forked_from_task_id=result.task.forked_from_task_id,
+            forked_from_task_title=result.task.forked_from_task_title,
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))

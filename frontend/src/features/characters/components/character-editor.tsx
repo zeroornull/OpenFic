@@ -1,10 +1,15 @@
 import { Box, Flex, Skeleton, Text } from "@radix-ui/themes";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Editor } from "@tiptap/react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { CollaborationErrorOverlay, MarkdownEditor, Spinner } from "@/components";
+import {
+  CollaborationErrorOverlay,
+  MarkdownEditor,
+  Spinner,
+  type EditorScrollRequest,
+} from "@/components";
 import { toast } from "@/components/toast";
 import { fetchSettings } from "@/features/settings/lib/settings-api";
 import {
@@ -68,6 +73,9 @@ interface CharacterEditorProps {
   canSave: () => boolean;
   onSave: (data: { name: string; description?: string }) => Promise<Character | null>;
   onCloseTab?: () => void;
+  scrollRequest?: EditorScrollRequest | null;
+  isActive?: boolean;
+  onScrollRequestHandled?: (seq: number) => void;
 }
 
 function CharacterEditorSpinner() {
@@ -89,6 +97,9 @@ export function CharacterEditor({
   canSave,
   onSave,
   onCloseTab,
+  scrollRequest = null,
+  isActive = true,
+  onScrollRequestHandled,
 }: CharacterEditorProps) {
   const { t } = useTranslation();
   const { data: editorSettings } = useQuery({ queryKey: ["settings"], queryFn: fetchSettings });
@@ -157,6 +168,9 @@ export function CharacterEditor({
         character={character}
         onSave={onSave}
         onCloseTab={onCloseTab}
+        scrollRequest={scrollRequest}
+        isActive={isActive}
+        onScrollRequestHandled={onScrollRequestHandled}
       />
     );
   }
@@ -168,6 +182,9 @@ export function CharacterEditor({
       isAgentLocked={isAgentLocked}
       canSave={canSave}
       onSave={onSave}
+      scrollRequest={scrollRequest}
+      isActive={isActive}
+      onScrollRequestHandled={onScrollRequestHandled}
     />
   );
 }
@@ -177,11 +194,17 @@ function StandardCharacterEditor({
   isAgentLocked = false,
   canSave,
   onSave,
+  scrollRequest = null,
+  isActive = true,
+  onScrollRequestHandled,
 }: {
   character: Character;
   isAgentLocked?: boolean;
   canSave: () => boolean;
   onSave: (data: { name: string; description?: string }) => Promise<Character | null>;
+  scrollRequest?: EditorScrollRequest | null;
+  isActive?: boolean;
+  onScrollRequestHandled?: (seq: number) => void;
 }) {
   const { t } = useTranslation();
   const editorRef = useRef<Editor | null>(null);
@@ -233,7 +256,8 @@ function StandardCharacterEditor({
     canSave,
     onSave: saveDraft,
   });
-  const tokenCount = useMemo(() => countTokens(description), [description]);
+  const deferredDescription = useDeferredValue(description);
+  const tokenCount = useMemo(() => countTokens(deferredDescription), [deferredDescription]);
 
   return (
     <MarkdownEditor
@@ -253,6 +277,9 @@ function StandardCharacterEditor({
       wordCountLabel={t("characters.tokenCount")}
       editorRef={editorRef}
       isLocked={isAgentLocked}
+      scrollRequest={scrollRequest}
+      isActive={isActive}
+      onScrollRequestHandled={onScrollRequestHandled}
     />
   );
 }
@@ -261,10 +288,16 @@ function CollaborativeCharacterEditor({
   character,
   onSave,
   onCloseTab,
+  scrollRequest,
+  isActive,
+  onScrollRequestHandled,
 }: {
   character: Character;
   onSave: (data: { name: string; description?: string }) => Promise<Character | null>;
   onCloseTab?: () => void;
+  scrollRequest?: EditorScrollRequest | null;
+  isActive?: boolean;
+  onScrollRequestHandled?: (seq: number) => void;
 }) {
   const { t } = useTranslation();
   const collaboration = useDocumentCollaboration("character", character.id);
@@ -289,6 +322,9 @@ function CollaborativeCharacterEditor({
       onSave={onSave}
       onCloseTab={onCloseTab}
       collaboration={{ ...collaboration, document }}
+      scrollRequest={scrollRequest}
+      isActive={isActive}
+      onScrollRequestHandled={onScrollRequestHandled}
     />
   );
 }
@@ -298,11 +334,17 @@ function CollaborativeCharacterEditorContent({
   onSave,
   onCloseTab,
   collaboration,
+  scrollRequest = null,
+  isActive = true,
+  onScrollRequestHandled,
 }: {
   character: Character;
   onSave: (data: { name: string; description?: string }) => Promise<Character | null>;
   onCloseTab?: () => void;
   collaboration: DocumentCollaboration;
+  scrollRequest?: EditorScrollRequest | null;
+  isActive?: boolean;
+  onScrollRequestHandled?: (seq: number) => void;
 }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -337,7 +379,8 @@ function CollaborativeCharacterEditorContent({
   const [liveDescription, setLiveDescription] = useState(() =>
     collaboration.document.getText("markdown").toString(),
   );
-  const tokenCount = useMemo(() => countTokens(liveDescription), [liveDescription]);
+  const deferredLiveDescription = useDeferredValue(liveDescription);
+  const tokenCount = useMemo(() => countTokens(deferredLiveDescription), [deferredLiveDescription]);
 
   const showContentLimitToast = useCallback(
     (content: string) => {
@@ -512,6 +555,9 @@ function CollaborativeCharacterEditorContent({
       wordCountLabel={t("characters.tokenCount")}
       editorRef={editorRef}
       isLocked={false}
+      scrollRequest={scrollRequest}
+      isActive={isActive}
+      onScrollRequestHandled={onScrollRequestHandled}
     />
   );
 }

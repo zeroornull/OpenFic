@@ -1,12 +1,14 @@
 import { Box, Flex, IconButton, Tooltip } from "@radix-ui/themes";
+import { useQueryClient } from "@tanstack/react-query";
 import { Bot, List, MessageSquareQuote } from "lucide-react";
 import { motion } from "motion/react";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Panel, Group, Separator } from "react-resizable-panels";
 import { useParams } from "react-router";
+import { useShallow } from "zustand/react/shallow";
 
-import { PanelLayoutLoading } from "@/components";
+import { PanelLayoutLoading, toast, type EditorScrollRequest } from "@/components";
 import {
   EditorSidebarControlsContext,
   useEditorSidebarControls,
@@ -18,17 +20,24 @@ import "./writing-page.css";
 import { AssistantSidebarHost, MobileAppSidebarTrigger, useAppShell } from "@/features/app-shell";
 import { useAssistantSidebarOpen } from "@/features/app-shell/components/app-shell-context";
 import { RightSidebarPanel } from "@/features/app-shell/components/right-sidebar-panel";
-import type { AssistantSidebarState } from "@/features/assistant";
+import type { AssistantSidebarState, ResolvedToolJumpTarget } from "@/features/assistant";
 import { useMobileSidebarSwipe } from "@/hooks/use-mobile-sidebar-swipe";
 import { usePersistedPanelLayout } from "@/hooks/use-persisted-panel-layout";
+import { fetchChapters, fetchNoteTree } from "@/lib/api-client";
+import type { Chapter } from "@/lib/chapter.types";
 
 import { ChapterEditor } from "../components/chapter-editor";
+import { ChapterReader, type ChapterReaderJumpRequest } from "../components/chapter-reader";
 import { EditorTabs, EmptyEditorTabs } from "../components/editor-tabs";
 import { NoteEditor } from "../components/note-editor";
 import { PageLoadingOverlay } from "../components/page-loading-overlay";
 import { WritingSidebar } from "../components/writing-sidebar";
 import { useNoteTree } from "../hooks/use-notes";
 import { useVolumeTree } from "../hooks/use-volumes";
+import {
+  resolveWritingEditorEntityFromSnapshot,
+  type WritingEditorEntityResult,
+} from "../hooks/use-writing-editor-entity";
 import { useTabsStore, useActiveTabId, useTabs, useTabsLoaded } from "../store/use-tabs-store";
 import { useWritingStore } from "../store/use-writing-store";
 
@@ -52,15 +61,32 @@ function blurMobileEditorElement(): void {
 
 export function WritingPage() {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const editorSidebarControls = useEditorSidebarControls();
   const { projectId } = useParams<{ projectId: string }>();
-  const { appendToAssistant, isMobile, openAssistantSidebar } = useAppShell();
+  const { appendToAssistant, closeAssistantSidebar, isMobile, openAssistantSidebar } =
+    useAppShell();
   const isAssistantSidebarOpen = useAssistantSidebarOpen();
 
-  const { setCurrentChapter, hydrateSidebarView } = useWritingStore();
+  const {
+    setCurrentChapter,
+    hydrateSidebarView,
+    chapterEditorMode,
+    setChapterEditorMode,
+    requestSidebarSyncToChapter,
+  } = useWritingStore(
+    useShallow((state) => ({
+      setCurrentChapter: state.setCurrentChapter,
+      hydrateSidebarView: state.hydrateSidebarView,
+      chapterEditorMode: state.chapterEditorMode,
+      setChapterEditorMode: state.setChapterEditorMode,
+      requestSidebarSyncToChapter: state.requestSidebarSyncToChapter,
+    })),
+  );
   const {
     openTab,
     openSingleTab,
+    replaceActiveChapterTab,
     syncTabsWithChapters,
     syncTabs,
     closeAllTabs,
@@ -101,6 +127,37 @@ export function WritingPage() {
   const [hasOpenedSummary, setHasOpenedSummary] = useState(false);
   const [hasEditorSelection, setHasEditorSelection] = useState(false);
   const addSelectionToConversationRef = useRef<(() => void) | null>(null);
+  const [readModeEntry, setReadModeEntry] = useState<{
+    chapterId: string;
+    scrollTop: number;
+    snapshot: Chapter | null;
+    serverChapter: Chapter | null;
+  } | null>(null);
+  const [pendingReadModeEntry, setPendingReadModeEntry] = useState<{
+    chapterId: string;
+    scrollTop: number;
+    snapshot: Chapter | null;
+    serverChapter: Chapter | null;
+  } | null>(null);
+  const pendingReadModeEntryRef = useRef<{
+    chapterId: string;
+    scrollTop: number;
+    snapshot: Chapter | null;
+    serverChapter: Chapter | null;
+  } | null>(null);
+  const [editModeSeedData, setEditModeSeedData] =
+    useState<WritingEditorEntityResult<Chapter> | null>(null);
+  const activeRefIdRef = useRef<string | null>(activeRefId);
+  activeRefIdRef.current = activeRefId;
+  const activeTypeRef = useRef<"chapter" | "note">(activeType);
+  activeTypeRef.current = activeType;
+  const [readerJumpRequest, setReaderJumpRequest] = useState<ChapterReaderJumpRequest | null>(null);
+  const readerJumpSequenceRef = useRef(0);
+  const [editorScrollRequest, setEditorScrollRequest] = useState<
+    (EditorScrollRequest & { type: "chapter" | "note"; entityId: string }) | null
+  >(null);
+  const editorScrollSequenceRef = useRef(0);
+  const toolJumpSequenceRef = useRef(0);
   const [assistantState, setAssistantState] = useState<AssistantSidebarState>({
     agentStatus: "idle",
     isAgentRunning: false,
@@ -120,6 +177,18 @@ export function WritingPage() {
     () => chaptersData?.volumes.flatMap((volume) => volume.chapters) ?? [],
     [chaptersData],
   );
+
+  const isChapterReadMode =
+    chapterEditorMode === "read" &&
+    activeType === "chapter" &&
+    allChapters.length > 0 &&
+    Boolean(readModeEntry?.chapterId ?? activeRefId);
+  const isEnteringReadMode =
+    !isChapterReadMode &&
+    pendingReadModeEntry !== null &&
+    activeType === "chapter" &&
+    allChapters.length > 0;
+  const activeReaderEntry = isChapterReadMode ? readModeEntry : pendingReadModeEntry;
 
   const allNotes = useMemo(() => {
     if (!noteTreeData) return [];
@@ -152,6 +221,12 @@ export function WritingPage() {
     if (prevProjectIdRef.current !== projectId) {
       hasInitialized.current = false;
       prevProjectIdRef.current = projectId;
+      setChapterEditorMode("edit");
+      setReadModeEntry(null);
+      pendingReadModeEntryRef.current = null;
+      setPendingReadModeEntry(null);
+      setEditModeSeedData(null);
+      setReaderJumpRequest(null);
       initialChapterNavigationSequenceRef.current += 1;
       setInitialCurrentChapterNavigationKey(
         `${projectId}:${initialChapterNavigationSequenceRef.current}`,
@@ -163,7 +238,7 @@ export function WritingPage() {
     };
 
     loadProject();
-  }, [projectId, setCurrentProject]);
+  }, [projectId, setChapterEditorMode, setCurrentProject]);
 
   useEffect(() => {
     if (!isTabsLoaded || isChaptersLoading || !chaptersData) return;
@@ -193,9 +268,17 @@ export function WritingPage() {
     hasInitialized.current = true;
   }, [activeTabId, isTabsLoaded, projectId]);
 
+  // Consume one-shot read->edit seed data right after ChapterEditor mounts with it
+  // so subsequent tab switches never reuse a stale snapshot.
   useEffect(() => {
+    if (!editModeSeedData || isChapterReadMode) return;
+    setEditModeSeedData(null);
+  }, [editModeSeedData, isChapterReadMode]);
+
+  useEffect(() => {
+    if (isChapterReadMode) return;
     setCurrentChapter(currentChapterId);
-  }, [currentChapterId, setCurrentChapter]);
+  }, [currentChapterId, isChapterReadMode, setCurrentChapter]);
 
   useEffect(() => {
     if (!isMobile || !currentChapterId) return;
@@ -223,9 +306,118 @@ export function WritingPage() {
 
   const handleChapterSelect = useCallback(
     (chapterId: string, chapterTitle: string) => {
+      if (isChapterReadMode) {
+        readerJumpSequenceRef.current += 1;
+        setReaderJumpRequest({ chapterId, sequence: readerJumpSequenceRef.current });
+        if (isMobile) {
+          setIsSidebarOpen(false);
+        }
+        return;
+      }
+      if (pendingReadModeEntryRef.current) {
+        pendingReadModeEntryRef.current = null;
+        setPendingReadModeEntry(null);
+      }
       handleSelectItem(chapterId, chapterTitle, "chapter");
     },
-    [handleSelectItem],
+    [handleSelectItem, isChapterReadMode, isMobile],
+  );
+
+  const handleEnterReadMode = useCallback(
+    ({
+      chapter,
+      serverChapter,
+      scrollTop,
+    }: {
+      chapter: Chapter;
+      serverChapter?: Chapter;
+      scrollTop: number;
+    }) => {
+      setHasEditorSelection(false);
+      setEditModeSeedData(null);
+      const nextPending = {
+        chapterId: chapter.id,
+        scrollTop,
+        snapshot: chapter,
+        serverChapter: serverChapter ?? null,
+      };
+      pendingReadModeEntryRef.current = nextPending;
+      setPendingReadModeEntry(nextPending);
+      setReaderJumpRequest(null);
+    },
+    [],
+  );
+
+  const handleReadModeReady = useCallback(() => {
+    const pending = pendingReadModeEntryRef.current;
+    if (!pending) return;
+    pendingReadModeEntryRef.current = null;
+    setPendingReadModeEntry(null);
+    // Abort if the user navigated to a different chapter or note while preloading.
+    if (activeTypeRef.current !== "chapter" || activeRefIdRef.current !== pending.chapterId) {
+      return;
+    }
+    setReadModeEntry(pending);
+    setCurrentChapter(pending.chapterId);
+    setChapterEditorMode("read");
+  }, [setChapterEditorMode, setCurrentChapter]);
+
+  const handleExitReadMode = useCallback(
+    async ({
+      chapterId,
+      title,
+      scrollTop,
+      chapter,
+    }: {
+      chapterId: string;
+      title: string;
+      scrollTop: number;
+      chapter?: Chapter | null;
+    }) => {
+      const tabActivated = replaceActiveChapterTab(chapterId, title, scrollTop);
+      if (tabActivated) {
+        const capturedServerChapter =
+          readModeEntry?.chapterId === chapterId ? readModeEntry.serverChapter : null;
+        const cachedServerChapter = queryClient.getQueryData<Chapter>(["chapter", chapterId]);
+        let authoritativeEntity: Chapter | null | undefined =
+          capturedServerChapter ?? cachedServerChapter ?? chapter;
+        if (capturedServerChapter && cachedServerChapter) {
+          const capturedTime = Date.parse(capturedServerChapter.updatedAt);
+          const cachedTime = Date.parse(cachedServerChapter.updatedAt);
+          if (
+            Number.isFinite(cachedTime) &&
+            (!Number.isFinite(capturedTime) || cachedTime > capturedTime)
+          ) {
+            authoritativeEntity = cachedServerChapter;
+          }
+        }
+        const resolvedSeed = authoritativeEntity
+          ? await resolveWritingEditorEntityFromSnapshot("chapter", authoritativeEntity, {
+              allowDeleteWorkingCopy: false,
+            })
+          : null;
+        setEditModeSeedData(resolvedSeed);
+        setCurrentChapter(chapterId);
+      } else {
+        setEditModeSeedData(null);
+      }
+      setReadModeEntry(null);
+      pendingReadModeEntryRef.current = null;
+      setPendingReadModeEntry(null);
+      setReaderJumpRequest(null);
+      setChapterEditorMode("edit");
+    },
+    [queryClient, readModeEntry, replaceActiveChapterTab, setChapterEditorMode, setCurrentChapter],
+  );
+
+  const handleReaderActiveChapterChange = useCallback(
+    (chapterId: string, syncSidebar: boolean) => {
+      setCurrentChapter(chapterId);
+      if (syncSidebar) {
+        requestSidebarSyncToChapter(chapterId);
+      }
+    },
+    [requestSidebarSyncToChapter, setCurrentChapter],
   );
 
   const handleEditorScrollPositionChange = useCallback(
@@ -251,9 +443,18 @@ export function WritingPage() {
 
   const handleNoteSelect = useCallback(
     (noteId: string, noteTitle: string) => {
+      if (pendingReadModeEntryRef.current) {
+        pendingReadModeEntryRef.current = null;
+        setPendingReadModeEntry(null);
+      }
+      if (isChapterReadMode) {
+        setChapterEditorMode("edit");
+        setReadModeEntry(null);
+        setReaderJumpRequest(null);
+      }
       handleSelectItem(noteId, noteTitle, "note");
     },
-    [handleSelectItem],
+    [handleSelectItem, isChapterReadMode, setChapterEditorMode],
   );
 
   const handleAddToConversation = useCallback(
@@ -271,6 +472,100 @@ export function WritingPage() {
       appendToAssistant(markup);
     },
     [appendToAssistant, isAssistantSidebarOpen, isMobile, openAssistantSidebar],
+  );
+
+  const handleEditorScrollRequestHandled = useCallback((seq: number) => {
+    setEditorScrollRequest((current) => (current?.seq === seq ? null : current));
+  }, []);
+
+  const handleJumpToToolTarget = useCallback(
+    async (target: ResolvedToolJumpTarget): Promise<boolean> => {
+      if (target.kind !== "chapter" && target.kind !== "note") {
+        return false;
+      }
+
+      const jumpSeq = ++toolJumpSequenceRef.current;
+      let resolvedTitle = target.title;
+      if (target.kind === "chapter") {
+        let matched = allChapters.find((chapter) => chapter.id === target.entityId);
+        if (!matched && projectId) {
+          const latestTree = await queryClient.fetchQuery({
+            queryKey: ["volume-tree", projectId],
+            queryFn: () => fetchChapters(projectId),
+          });
+          if (jumpSeq !== toolJumpSequenceRef.current) return true;
+          matched = latestTree.volumes
+            .flatMap((volume) => volume.chapters)
+            .find((chapter) => chapter.id === target.entityId);
+        }
+        if (!matched) {
+          toast.error(t("rightSidebar.loadFailed"));
+          return true;
+        }
+        resolvedTitle = matched.title;
+      } else {
+        let matched = allNotes.find((note) => note.id === target.entityId);
+        if (!matched && projectId) {
+          const latestTree = await queryClient.fetchQuery({
+            queryKey: ["note-tree", projectId],
+            queryFn: () => fetchNoteTree(projectId),
+          });
+          if (jumpSeq !== toolJumpSequenceRef.current) return true;
+          const walk = (
+            categories: typeof latestTree.categories,
+          ): { id: string; title: string }[] =>
+            categories.flatMap((cat) => [...cat.notes, ...walk(cat.categories)]);
+          const latestNotes = [...walk(latestTree.categories), ...latestTree.rootNotes];
+          matched = latestNotes.find((note) => note.id === target.entityId);
+        }
+        if (!matched) {
+          toast.error(t("rightSidebar.loadFailed"));
+          return true;
+        }
+        resolvedTitle = matched.title;
+      }
+
+      if (jumpSeq !== toolJumpSequenceRef.current) return true;
+
+      if (pendingReadModeEntryRef.current) {
+        pendingReadModeEntryRef.current = null;
+        setPendingReadModeEntry(null);
+      }
+      if (isChapterReadMode) {
+        setChapterEditorMode("edit");
+        setReadModeEntry(null);
+        setReaderJumpRequest(null);
+      }
+
+      handleSelectItem(target.entityId, resolvedTitle, target.kind);
+      if (target.scrollToLine != null && target.scrollToLine >= 1) {
+        editorScrollSequenceRef.current += 1;
+        setEditorScrollRequest({
+          type: target.kind,
+          entityId: target.entityId,
+          line: target.scrollToLine,
+          seq: editorScrollSequenceRef.current,
+        });
+      } else {
+        setEditorScrollRequest(null);
+      }
+      if (isMobile) {
+        closeAssistantSidebar();
+      }
+      return true;
+    },
+    [
+      allChapters,
+      allNotes,
+      closeAssistantSidebar,
+      handleSelectItem,
+      isChapterReadMode,
+      isMobile,
+      projectId,
+      queryClient,
+      setChapterEditorMode,
+      t,
+    ],
   );
 
   const handleOpenSummary = useCallback(() => {
@@ -345,44 +640,95 @@ export function WritingPage() {
             >
               <EditorSidebarControlsContext.Provider value={editorSidebarControls}>
                 <div className="writing-page-editor-shell">
-                  <EditorTabs
-                    onAddToConversation={isViewingSubagent ? undefined : handleAddToConversation}
-                  />
+                  {!isChapterReadMode && (
+                    <EditorTabs
+                      onAddToConversation={isViewingSubagent ? undefined : handleAddToConversation}
+                    />
+                  )}
 
                   <Box className="writing-page-content-fill">
-                    {activeTabId ? (
-                      activeType === "note" ? (
-                        <NoteEditor
-                          noteId={activeRefId}
-                          onCloseTab={
-                            activeTabId && !activeTab?.isLocked
-                              ? () => closeTab(activeTabId)
-                              : undefined
-                          }
-                          scrollTop={activeEditorScrollTop}
+                    {(isChapterReadMode || isEnteringReadMode) && (
+                      <div
+                        className={
+                          isChapterReadMode
+                            ? "writing-page-reader-layer"
+                            : "writing-page-reader-layer writing-page-reader-layer--preloading"
+                        }
+                      >
+                        <ChapterReader
+                          key={`reader:${projectId}`}
                           projectId={projectId}
-                          isAgentLocked={isAgentLocked}
-                          onScrollPositionChange={handleNoteScrollPositionChange}
-                        />
-                      ) : (
-                        <ChapterEditor
-                          chapterId={activeRefId}
-                          onCloseTab={
-                            activeTabId && !activeTab?.isLocked
-                              ? () => closeTab(activeTabId)
-                              : undefined
+                          chapters={allChapters}
+                          initialChapterId={
+                            activeReaderEntry?.chapterId ?? activeRefId ?? allChapters[0].id
                           }
-                          scrollTop={activeEditorScrollTop}
-                          isAgentLocked={isAgentLocked}
-                          onScrollPositionChange={handleChapterScrollPositionChange}
-                          onAddToConversation={
-                            isViewingSubagent ? undefined : handleAddToConversation
+                          initialOffsetInChapter={
+                            activeReaderEntry?.scrollTop ?? activeEditorScrollTop
                           }
+                          initialChapterSnapshot={activeReaderEntry?.snapshot}
+                          jumpRequest={readerJumpRequest}
+                          isPreloading={isEnteringReadMode}
+                          onReady={handleReadModeReady}
+                          onExitReadMode={handleExitReadMode}
+                          onActiveChapterChange={handleReaderActiveChapterChange}
                         />
-                      )
-                    ) : (
-                      <EmptyEditorTabs />
+                      </div>
                     )}
+                    {!isChapterReadMode &&
+                      (activeTabId ? (
+                        activeType === "note" ? (
+                          <NoteEditor
+                            noteId={activeRefId}
+                            onCloseTab={
+                              activeTabId && !activeTab?.isLocked
+                                ? () => closeTab(activeTabId)
+                                : undefined
+                            }
+                            scrollTop={activeEditorScrollTop}
+                            projectId={projectId}
+                            isAgentLocked={isAgentLocked}
+                            onScrollPositionChange={handleNoteScrollPositionChange}
+                            scrollRequest={
+                              editorScrollRequest?.type === "note" &&
+                              editorScrollRequest.entityId === activeRefId
+                                ? { line: editorScrollRequest.line, seq: editorScrollRequest.seq }
+                                : null
+                            }
+                            onScrollRequestHandled={handleEditorScrollRequestHandled}
+                          />
+                        ) : (
+                          <ChapterEditor
+                            chapterId={activeRefId}
+                            initialChapterData={
+                              editModeSeedData?.entity.id === activeRefId ? editModeSeedData : null
+                            }
+                            onCloseTab={
+                              activeTabId && !activeTab?.isLocked
+                                ? () => closeTab(activeTabId)
+                                : undefined
+                            }
+                            scrollTop={activeEditorScrollTop}
+                            isAgentLocked={isAgentLocked}
+                            onScrollPositionChange={handleChapterScrollPositionChange}
+                            scrollRequest={
+                              editorScrollRequest?.type === "chapter" &&
+                              editorScrollRequest.entityId === activeRefId
+                                ? { line: editorScrollRequest.line, seq: editorScrollRequest.seq }
+                                : null
+                            }
+                            onScrollRequestHandled={handleEditorScrollRequestHandled}
+                            onEnterReadMode={
+                              allChapters.length > 0 ? handleEnterReadMode : undefined
+                            }
+                            isEnteringReadMode={isEnteringReadMode}
+                            onAddToConversation={
+                              isViewingSubagent ? undefined : handleAddToConversation
+                            }
+                          />
+                        )
+                      ) : (
+                        <EmptyEditorTabs />
+                      ))}
                   </Box>
                 </div>
               </EditorSidebarControlsContext.Provider>
@@ -394,6 +740,7 @@ export function WritingPage() {
                   projectId={projectId}
                   onStateChange={setAssistantState}
                   onOpenMentionChapter={handleChapterSelect}
+                  onJumpToToolTarget={handleJumpToToolTarget}
                   isMobileOverlay={false}
                 />
               </Box>
@@ -402,99 +749,149 @@ export function WritingPage() {
         ) : isMobile ? (
           <Flex className="writing-page-mobile-layout">
             <div className="writing-page-editor-shell writing-page-editor-shell--mobile">
-              <Flex
-                align="center"
-                justify="between"
-                px="3"
-                py="2"
-                className="writing-page-mobile-topbar"
-              >
+              {!isChapterReadMode && (
                 <Flex
                   align="center"
-                  gap="1"
+                  justify="between"
+                  px="3"
+                  py="2"
+                  className="writing-page-mobile-topbar"
                 >
-                  <MobileAppSidebarTrigger />
-                  <Tooltip content={t("writing.chapters")}>
-                    <IconButton
-                      variant="ghost"
-                      color="gray"
-                      highContrast
-                      size="2"
-                      aria-label={t("writing.chapters")}
-                      onClick={() => setIsSidebarOpen((open) => !open)}
-                    >
-                      <List size={18} />
-                    </IconButton>
-                  </Tooltip>
-                </Flex>
-
-                <Flex
-                  align="center"
-                  gap="1"
-                >
-                  {!isViewingSubagent && hasEditorSelection && (
-                    <Tooltip content={t("editor.addSelectedToConversation")}>
+                  <Flex
+                    align="center"
+                    gap="1"
+                  >
+                    <MobileAppSidebarTrigger />
+                    <Tooltip content={t("writing.chapters")}>
                       <IconButton
                         variant="ghost"
                         color="gray"
                         highContrast
                         size="2"
-                        aria-label={t("editor.addSelectedToConversation")}
-                        onClick={() => addSelectionToConversationRef.current?.()}
+                        aria-label={t("writing.chapters")}
+                        onClick={() => setIsSidebarOpen((open) => !open)}
                       >
-                        <MessageSquareQuote size={18} />
+                        <List size={18} />
                       </IconButton>
                     </Tooltip>
-                  )}
-                  <Tooltip content={t("assistant.mobileTitle")}>
-                    <IconButton
-                      variant="ghost"
-                      color="gray"
-                      highContrast
-                      size="2"
-                      aria-label={t("assistant.mobileTitle")}
-                      onClick={openAssistantSidebar}
-                    >
-                      <Bot size={18} />
-                    </IconButton>
-                  </Tooltip>
+                  </Flex>
+
+                  <Flex
+                    align="center"
+                    gap="1"
+                  >
+                    {!isViewingSubagent && hasEditorSelection && (
+                      <Tooltip content={t("editor.addSelectedToConversation")}>
+                        <IconButton
+                          variant="ghost"
+                          color="gray"
+                          highContrast
+                          size="2"
+                          aria-label={t("editor.addSelectedToConversation")}
+                          onClick={() => addSelectionToConversationRef.current?.()}
+                        >
+                          <MessageSquareQuote size={18} />
+                        </IconButton>
+                      </Tooltip>
+                    )}
+                    <Tooltip content={t("assistant.mobileTitle")}>
+                      <IconButton
+                        variant="ghost"
+                        color="gray"
+                        highContrast
+                        size="2"
+                        aria-label={t("assistant.mobileTitle")}
+                        onClick={openAssistantSidebar}
+                      >
+                        <Bot size={18} />
+                      </IconButton>
+                    </Tooltip>
+                  </Flex>
                 </Flex>
-              </Flex>
+              )}
 
               <Box className="writing-page-content-fill">
-                {activeTabId ? (
-                  activeType === "note" ? (
-                    <NoteEditor
-                      noteId={activeRefId}
-                      onCloseTab={
-                        activeTabId && !activeTab?.isLocked
-                          ? () => closeTab(activeTabId)
-                          : undefined
-                      }
-                      scrollTop={activeEditorScrollTop}
+                {(isChapterReadMode || isEnteringReadMode) && (
+                  <div
+                    className={
+                      isChapterReadMode
+                        ? "writing-page-reader-layer"
+                        : "writing-page-reader-layer writing-page-reader-layer--preloading"
+                    }
+                  >
+                    <ChapterReader
+                      key={`reader:${projectId}`}
                       projectId={projectId}
-                      isAgentLocked={isAgentLocked}
-                      onScrollPositionChange={handleNoteScrollPositionChange}
-                    />
-                  ) : (
-                    <ChapterEditor
-                      chapterId={activeRefId}
-                      onCloseTab={
-                        activeTabId && !activeTab?.isLocked
-                          ? () => closeTab(activeTabId)
-                          : undefined
+                      chapters={allChapters}
+                      initialChapterId={
+                        activeReaderEntry?.chapterId ?? activeRefId ?? allChapters[0].id
                       }
-                      scrollTop={activeEditorScrollTop}
-                      isAgentLocked={isAgentLocked}
-                      onScrollPositionChange={handleChapterScrollPositionChange}
-                      onAddToConversation={isViewingSubagent ? undefined : handleAddToConversation}
-                      onSelectionChange={setHasEditorSelection}
-                      addSelectionToConversationRef={addSelectionToConversationRef}
+                      initialOffsetInChapter={activeReaderEntry?.scrollTop ?? activeEditorScrollTop}
+                      initialChapterSnapshot={activeReaderEntry?.snapshot}
+                      jumpRequest={readerJumpRequest}
+                      isMobile
+                      isPreloading={isEnteringReadMode}
+                      onReady={handleReadModeReady}
+                      onExitReadMode={handleExitReadMode}
+                      onActiveChapterChange={handleReaderActiveChapterChange}
                     />
-                  )
-                ) : (
-                  <EmptyEditorTabs />
+                  </div>
                 )}
+                {!isChapterReadMode &&
+                  (activeTabId ? (
+                    activeType === "note" ? (
+                      <NoteEditor
+                        noteId={activeRefId}
+                        onCloseTab={
+                          activeTabId && !activeTab?.isLocked
+                            ? () => closeTab(activeTabId)
+                            : undefined
+                        }
+                        scrollTop={activeEditorScrollTop}
+                        projectId={projectId}
+                        isAgentLocked={isAgentLocked}
+                        onScrollPositionChange={handleNoteScrollPositionChange}
+                        scrollRequest={
+                          editorScrollRequest?.type === "note" &&
+                          editorScrollRequest.entityId === activeRefId
+                            ? { line: editorScrollRequest.line, seq: editorScrollRequest.seq }
+                            : null
+                        }
+                        onScrollRequestHandled={handleEditorScrollRequestHandled}
+                      />
+                    ) : (
+                      <ChapterEditor
+                        chapterId={activeRefId}
+                        initialChapterData={
+                          editModeSeedData?.entity.id === activeRefId ? editModeSeedData : null
+                        }
+                        onCloseTab={
+                          activeTabId && !activeTab?.isLocked
+                            ? () => closeTab(activeTabId)
+                            : undefined
+                        }
+                        scrollTop={activeEditorScrollTop}
+                        isAgentLocked={isAgentLocked}
+                        onScrollPositionChange={handleChapterScrollPositionChange}
+                        scrollRequest={
+                          editorScrollRequest?.type === "chapter" &&
+                          editorScrollRequest.entityId === activeRefId
+                            ? { line: editorScrollRequest.line, seq: editorScrollRequest.seq }
+                            : null
+                        }
+                        onScrollRequestHandled={handleEditorScrollRequestHandled}
+                        onEnterReadMode={allChapters.length > 0 ? handleEnterReadMode : undefined}
+                        isEnteringReadMode={isEnteringReadMode}
+                        onAddToConversation={
+                          isViewingSubagent ? undefined : handleAddToConversation
+                        }
+                        onSelectionChange={setHasEditorSelection}
+                        addSelectionToConversationRef={addSelectionToConversationRef}
+                      />
+                    )
+                  ) : (
+                    <EmptyEditorTabs />
+                  ))}
               </Box>
 
               <motion.div
@@ -533,6 +930,7 @@ export function WritingPage() {
           projectId={projectId}
           onStateChange={setAssistantState}
           onOpenMentionChapter={handleChapterSelect}
+          onJumpToToolTarget={handleJumpToToolTarget}
           isMobileOverlay
         />
       )}

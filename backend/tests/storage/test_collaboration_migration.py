@@ -76,7 +76,7 @@ def test_collaboration_upgrade_keeps_main_and_experimental_data(
                 connection.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                == "excerpt_image_key"
+                == "1032"
             )
             assert (
                 connection.execute(

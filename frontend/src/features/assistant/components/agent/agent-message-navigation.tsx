@@ -1,4 +1,6 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -17,6 +19,7 @@ import {
   getMessageNavigationNeighborScale,
   getMessageNavigationScrollState,
 } from "./agent-message-navigation-utils";
+import { InlineMentionText } from "./inline-mention-text";
 
 import "./agent-message-navigation.css";
 
@@ -26,11 +29,63 @@ interface AgentMessageNavigationProps {
   onNavigate: (blockIndex: number) => void;
 }
 
-function normalizeUserPreview(content: string): string {
-  return content.replace(/\s+/g, " ").trim();
-}
+const AgentMessageNavigationRow = memo(function AgentMessageNavigationRow({
+  index,
+  blockIndex,
+  isActive,
+  isHovered,
+  neighborDistance,
+  neighborScale,
+  label,
+  registerRef,
+  onNavigate,
+  onHoverFocus,
+  onHoverLeave,
+  onBlur,
+}: {
+  index: number;
+  blockIndex: number;
+  isActive: boolean;
+  isHovered: boolean;
+  neighborDistance: number;
+  neighborScale: number | undefined;
+  label: string;
+  registerRef: (index: number, element: HTMLLIElement | null) => void;
+  onNavigate: (blockIndex: number) => void;
+  onHoverFocus: (index: number) => void;
+  onHoverLeave: () => void;
+  onBlur: (event: FocusEvent<HTMLButtonElement>) => void;
+}) {
+  const previewId = `agent-message-navigation-preview-${index}`;
 
-export function AgentMessageNavigation({
+  return (
+    <li
+      ref={(element) => registerRef(index, element)}
+      className="agent-message-navigation-item"
+      data-active={isActive ? "true" : undefined}
+      data-hovered={isHovered ? "true" : undefined}
+      data-neighbor={neighborDistance || undefined}
+      data-neighbor-scale={neighborScale}
+    >
+      <button
+        type="button"
+        className="agent-message-navigation-button"
+        aria-label={label}
+        aria-current={isActive ? "location" : undefined}
+        aria-describedby={isHovered ? previewId : undefined}
+        onClick={() => onNavigate(blockIndex)}
+        onPointerEnter={() => onHoverFocus(index)}
+        onPointerLeave={onHoverLeave}
+        onFocus={() => onHoverFocus(index)}
+        onBlur={onBlur}
+      >
+        <span className="agent-message-navigation-line" />
+      </button>
+    </li>
+  );
+});
+
+export const AgentMessageNavigation = memo(function AgentMessageNavigation({
   items,
   activeIndex,
   onNavigate,
@@ -57,21 +112,25 @@ export function AgentMessageNavigation({
     [],
   );
 
-  const cancelHoverClear = () => {
+  const registerItemRef = useCallback((index: number, element: HTMLLIElement | null) => {
+    itemRefs.current[index] = element;
+  }, []);
+
+  const cancelHoverClear = useCallback(() => {
     if (hoverClearTimeoutRef.current === null) return;
     window.clearTimeout(hoverClearTimeoutRef.current);
     hoverClearTimeoutRef.current = null;
-  };
+  }, []);
 
-  const scheduleHoverClear = () => {
+  const scheduleHoverClear = useCallback(() => {
     cancelHoverClear();
     hoverClearTimeoutRef.current = window.setTimeout(() => {
       hoverClearTimeoutRef.current = null;
       setHoveredIndex(null);
     }, 120);
-  };
+  }, [cancelHoverClear]);
 
-  const updatePreviewPosition = (index: number) => {
+  const updatePreviewPosition = useCallback((index: number) => {
     const item = itemRefs.current[index];
     const navigation = navigationRef.current;
     if (!item || !navigation) return;
@@ -79,7 +138,7 @@ export function AgentMessageNavigation({
     const itemRect = item.getBoundingClientRect();
     const navigationRect = navigation.getBoundingClientRect();
     setPreviewTop(itemRect.top - navigationRect.top + itemRect.height / 2);
-  };
+  }, []);
 
   const updateScrollState = () => {
     const track = trackRef.current;
@@ -98,31 +157,40 @@ export function AgentMessageNavigation({
     );
   };
 
-  const handleFocus = (index: number) => {
-    cancelHoverClear();
-    setHoveredIndex(index);
-    updatePreviewPosition(index);
-  };
+  const handleFocus = useCallback(
+    (index: number) => {
+      cancelHoverClear();
+      setHoveredIndex(index);
+      updatePreviewPosition(index);
+    },
+    [cancelHoverClear, updatePreviewPosition],
+  );
 
-  const handleBlur = (event: FocusEvent<HTMLButtonElement>) => {
-    if (
-      event.relatedTarget instanceof Node &&
-      navigationRef.current?.contains(event.relatedTarget)
-    ) {
-      return;
-    }
-    scheduleHoverClear();
-  };
+  const handleBlur = useCallback(
+    (event: FocusEvent<HTMLButtonElement>) => {
+      if (
+        event.relatedTarget instanceof Node &&
+        navigationRef.current?.contains(event.relatedTarget)
+      ) {
+        return;
+      }
+      scheduleHoverClear();
+    },
+    [scheduleHoverClear],
+  );
 
   const handleTrackScroll = () => {
     updateScrollState();
     if (hoveredIndex !== null) updatePreviewPosition(hoveredIndex);
   };
 
-  const handleNavigate = (blockIndex: number) => {
-    cancelHoverClear();
-    onNavigate(blockIndex);
-  };
+  const handleNavigate = useCallback(
+    (blockIndex: number) => {
+      cancelHoverClear();
+      onNavigate(blockIndex);
+    },
+    [cancelHoverClear, onNavigate],
+  );
 
   useLayoutEffect(() => {
     const track = trackRef.current;
@@ -154,6 +222,7 @@ export function AgentMessageNavigation({
   if (items.length < 2) return null;
 
   const hoveredItem = hoveredIndex === null ? null : (items[hoveredIndex] ?? null);
+  const hoveredUserContent = hoveredItem?.userContent.trim() ?? "";
   const hoveredPreviewId =
     hoveredIndex === null ? null : `agent-message-navigation-preview-${hoveredIndex}`;
   const trackStyle =
@@ -193,35 +262,23 @@ export function AgentMessageNavigation({
                   ) * 1000,
                 )
               : undefined;
-            const previewId = `agent-message-navigation-preview-${index}`;
 
             return (
-              <li
+              <AgentMessageNavigationRow
                 key={item.id}
-                ref={(element) => {
-                  itemRefs.current[index] = element;
-                }}
-                className="agent-message-navigation-item"
-                data-active={isActive ? "true" : undefined}
-                data-hovered={isHovered ? "true" : undefined}
-                data-neighbor={neighborDistance || undefined}
-                data-neighbor-scale={neighborScale}
-              >
-                <button
-                  type="button"
-                  className="agent-message-navigation-button"
-                  aria-label={t("assistant.messageNavigation.item", { count: index + 1 })}
-                  aria-current={isActive ? "location" : undefined}
-                  aria-describedby={isHovered ? previewId : undefined}
-                  onClick={() => handleNavigate(item.blockIndex)}
-                  onPointerEnter={() => handleFocus(index)}
-                  onPointerLeave={scheduleHoverClear}
-                  onFocus={() => handleFocus(index)}
-                  onBlur={handleBlur}
-                >
-                  <span className="agent-message-navigation-line" />
-                </button>
-              </li>
+                index={index}
+                blockIndex={item.blockIndex}
+                isActive={isActive}
+                isHovered={isHovered}
+                neighborDistance={neighborDistance}
+                neighborScale={neighborScale}
+                label={t("assistant.messageNavigation.item", { count: index + 1 })}
+                registerRef={registerItemRef}
+                onNavigate={handleNavigate}
+                onHoverFocus={handleFocus}
+                onHoverLeave={scheduleHoverClear}
+                onBlur={handleBlur}
+              />
             );
           })}
         </ol>
@@ -260,8 +317,14 @@ export function AgentMessageNavigation({
           onPointerLeave={scheduleHoverClear}
         >
           <div className="agent-message-navigation-user-preview">
-            {normalizeUserPreview(hoveredItem.userContent) ||
-              t("assistant.messageNavigation.emptyUser")}
+            {hoveredUserContent ? (
+              <InlineMentionText
+                text={hoveredUserContent}
+                singleLine
+              />
+            ) : (
+              t("assistant.messageNavigation.emptyUser")
+            )}
           </div>
           {hoveredItem.assistantContent ? (
             <StreamingMarkdown
@@ -273,4 +336,4 @@ export function AgentMessageNavigation({
       ) : null}
     </nav>
   );
-}
+});

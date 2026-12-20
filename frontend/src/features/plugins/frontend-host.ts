@@ -1,5 +1,7 @@
 import { buildSelectionMentionTag } from "@/features/assistant/lib/mention-text";
 import { apiClient } from "@/lib/api-client";
+import type { EditorSelectionRange } from "@/lib/editor-selection-range";
+import type { MarkdownEditorMode } from "@/stores";
 
 import type { SelectionSnapshot } from "./selection";
 
@@ -9,8 +11,13 @@ export interface EditorSnapshot {
   projectId: string;
   title: string;
   content: string;
-  selection: { from: number; to: number; text: string };
+  selection: {
+    from: number;
+    to: number;
+    text: string;
+  } & EditorSelectionRange;
   locked: boolean;
+  mode?: MarkdownEditorMode;
 }
 export interface PluginEditor {
   read: () => EditorSnapshot;
@@ -102,6 +109,9 @@ export async function frontendCall(
     if (!selectionContext?.target) throw new Error("No matching Agent conversation is available");
     const prompt = params.prompt;
     if (typeof prompt !== "string" || prompt.length > 4000) throw new Error("Invalid quote prompt");
+    const position = params.position;
+    if (position !== undefined && position !== "end" && position !== "last-caret")
+      throw new Error("Invalid quote position");
     const data = {
       pluginId,
       prompt,
@@ -110,7 +120,12 @@ export async function frontendCall(
     };
     const markup = buildSelectionMentionTag(selectionContext.text, data);
     if (markup.length > 48_000) throw new Error("Selection is too large to quote");
-    const detail = { ...selectionContext.target, markup, handled: false };
+    const detail = {
+      ...selectionContext.target,
+      markup,
+      position: position ?? "end",
+      handled: false,
+    };
     window.dispatchEvent(new CustomEvent("openfic:assistant-quote", { detail }));
     if (!detail.handled) throw new Error("The selected Agent conversation is no longer available");
     return null;
@@ -134,7 +149,8 @@ export async function frontendCall(
       }
       return snapshot;
     }
-    if (activeEditor.read().locked) throw new Error("Editor is locked by an Agent");
+    if (method !== "editor.setMode" && activeEditor.read().locked)
+      throw new Error("Editor is locked by an Agent");
     return activeEditor.run(method.slice(7), params);
   }
   if (method === "ui.navigate") {

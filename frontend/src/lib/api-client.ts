@@ -1070,6 +1070,46 @@ export async function fetchChapter(chapterId: string): Promise<Chapter> {
 }
 
 /**
+ * 批量获取章节详情（用于阅读模式预加载）
+ */
+export async function fetchChaptersBatch(
+  projectId: string,
+  chapterIds: string[],
+  signal?: AbortSignal,
+): Promise<Chapter[]> {
+  if (chapterIds.length === 0) return [];
+  try {
+    const response = await apiClient.post<Record<string, unknown>[]>(
+      `/projects/${projectId}/chapters/batch-get`,
+      { chapter_ids: chapterIds },
+      { signal },
+    );
+    return (response.data ?? []).map(transformChapter);
+  } catch (error) {
+    if (
+      axios.isAxiosError(error) &&
+      (error.response?.status === 404 || error.response?.status === 405)
+    ) {
+      const results = await Promise.all(
+        chapterIds.map(async (id) => {
+          try {
+            const res = await apiClient.get(`/chapters/${id}`, { signal });
+            return transformChapter(res.data);
+          } catch (err) {
+            if (signal?.aborted || axios.isCancel(err)) {
+              throw err;
+            }
+            return null;
+          }
+        }),
+      );
+      return results.filter((item): item is Chapter => item !== null);
+    }
+    throw error;
+  }
+}
+
+/**
  * 创建章节
  */
 export async function createChapter(projectId: string, data: ChapterCreate): Promise<Chapter> {
@@ -2397,6 +2437,9 @@ function transformTask(raw: Record<string, unknown>): Task {
     currentRevisionId: raw.current_revision_id as string | null | undefined,
     currentMessageId: raw.current_message_id as string | null | undefined,
     agentSessionId: raw.agent_session_id as string | null | undefined,
+    forkedFromTaskId: typeof raw.forked_from_task_id === "string" ? raw.forked_from_task_id : null,
+    forkedFromTaskTitle:
+      typeof raw.forked_from_task_title === "string" ? raw.forked_from_task_title : null,
     isFavorited: raw.is_favorited as boolean,
     createdAt: normalizeUtcDateString(raw.created_at),
     updatedAt: normalizeUtcDateString(raw.updated_at),
@@ -2413,6 +2456,9 @@ function transformTaskListItem(raw: Record<string, unknown>): TaskListItem {
     tokenCache: Number(raw.token_cache ?? raw.tokenCache ?? 0),
     contextInputTokens: Number(raw.context_input_tokens ?? raw.contextInputTokens ?? 0),
     cost: Number(raw.cost ?? 0),
+    forkedFromTaskId: typeof raw.forked_from_task_id === "string" ? raw.forked_from_task_id : null,
+    forkedFromTaskTitle:
+      typeof raw.forked_from_task_title === "string" ? raw.forked_from_task_title : null,
     isRunning: raw.is_running === true,
     isFavorited: raw.is_favorited as boolean,
     createdAt: normalizeUtcDateString(raw.created_at),
@@ -3008,11 +3054,14 @@ export async function forkAgentSession(
   sourceRevisionId: string,
   modelId: string,
   reasoningEffort?: ReasoningEffort,
+  title?: string,
 ): Promise<AgentForkResponse> {
+  const trimmedTitle = title?.trim();
   const response = await apiClient.post(`/agent/sessions/${sessionId}/fork`, {
     source_revision_id: sourceRevisionId,
     model_id: modelId,
     ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+    ...(trimmedTitle ? { title: trimmedTitle } : {}),
   });
   return response.data;
 }
